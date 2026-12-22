@@ -1,0 +1,158 @@
+{
+  "receipt": 62,
+  "anchors": [
+    {
+      "id": "A-c5ba6405ae76",
+      "sourceId": "W008-f36ee628",
+      "quote": "啊，对于这个葡萄糖的这个转运呢，有没有转运蛋白的帮助啊，是非常大的一个区别啊，这是做的一个嗯这个这个测试，在用不同的细胞。",
+      "topicKeys": [
+        "unit-62a3b3e67d4281acb7"
+      ]
+    },
+    {
+      "id": "A-b63eecaee435",
+      "sourceId": "W009-f36ee628",
+      "quote": "但是呢，如果在这些啊细胞里头，比如说肝细胞或者是红细胞里头，这个葡萄糖的这个摄入的这个就是或者它的这个转运速度呢，就显然的比这个简单扩散的要加大的多，就是因为在这两个细胞里头都有葡萄糖转运蛋白。",
+      "topicKeys": [
+        "unit-62a3b3e67d4281acb7"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "id": "f1",
+      "kind": "axis",
+      "text": "纵轴标签为“Initial rate of glucose uptake, V₀”，刻度标有250和500。",
+      "visibleText": "Initial rate of glucose uptake, V₀; 250; 500"
+    },
+    {
+      "id": "f2",
+      "kind": "axis",
+      "text": "横轴标签为“External concentration of glucose (mM)”，刻度从0至14。",
+      "visibleText": "External concentration of glucose (mM); 0...14"
+    },
+    {
+      "id": "f3",
+      "kind": "trend",
+      "text": "深红色曲线标记为“GLUT1 (erythrocytes) 红细胞”，呈饱和曲线趋势，随横轴数值增加而上升并趋于平缓，接近Vmax虚线。",
+      "visibleText": "GLUT1 (erythrocytes); 红细胞; Vmax"
+    },
+    {
+      "id": "f4",
+      "kind": "trend",
+      "text": "棕色曲线标记为“GLUT2 (liver cells)”，位于GLUT1曲线下方，随横轴数值增加而上升。",
+      "visibleText": "GLUT2 (liver cells)"
+    },
+    {
+      "id": "f5",
+      "kind": "trend",
+      "text": "蓝色直线标记为“Simple diffusion”，位于最下方，随横轴数值增加呈线性缓慢上升。",
+      "visibleText": "Simple diffusion"
+    },
+    {
+      "id": "f6",
+      "kind": "quantity",
+      "text": "图中用虚线标示了GLUT1曲线的1/2Vmax对应纵轴250，其对应的横轴位置标记为Km，数值在1与2之间。",
+      "visibleText": "1/2Vmax; Km"
+    },
+    {
+      "id": "f7",
+      "kind": "observation",
+      "text": "图下方文字说明特征：“具有通透酶特性，转运速率强，转运特异性强。”",
+      "visibleText": "特征：具有通透酶特性，转运速率强，转运特异性强。"
+    }
+  ],
+  "raw": {
+    "supports": [
+      {
+        "id": "s1",
+        "anchorId": "A-b63eecaee435",
+        "subjectQuote": "肝细胞或者是红细胞里头，这个葡萄糖的这个摄入的这个就是或者它的这个转运速度呢，就显然的比这个简单扩散的要加大的多",
+        "relation": "direct",
+        "property": "转运速率强",
+        "reason": "老师明确对比了有蛋白协助（肝/红细胞）与简单扩散的速率差异，指出前者加大得多，直接支持图中曲线趋势及下方文字结论。"
+      }
+    ],
+    "panels": [
+      {
+        "id": "p1",
+        "type": "curve",
+        "anchorId": "A-c5ba6405ae76",
+        "subjectQuote": "对于这个葡萄糖的这个转运呢，有没有转运蛋白的帮助啊，是非常大的一个区别啊，这是做的一个嗯这个这个测试",
+        "labelSubjectQuote": "GLUT1 (erythrocytes) 红细胞; GLUT2 (liver cells); Simple diffusion",
+        "labelFactIds": [
+          "f3",
+          "f4",
+          "f5"
+        ],
+        "memberFactIds": [
+          "f1",
+          "f2",
+          "f3",
+          "f4",
+          "f5",
+          "f6"
+        ],
+        "reason": "老师明确指引学生看图（“这是做的一个测试”），并逐一分析了图中的三条曲线：Simple diffusion（缓慢）、GLUT1/红细胞（快）、GLUT2/肝细胞（快），且对比了它们的效率。虽然老师未逐字读出坐标轴和Km/Vmax数值，但作为正在分析的动力学曲线面板，其轴定义、单位和关键参数（Km, Vmax）属于读图还原范围。"
+      }
+    ],
+    "checks": [
+      {
+        "id": "f1",
+        "visible": true,
+        "scope": "panel",
+        "supportId": null,
+        "panelId": "p1",
+        "reason": "属于正在分析的曲线面板的纵轴定义，虽未口播但为读图必要信息。"
+      },
+      {
+        "id": "f2",
+        "visible": true,
+        "scope": "panel",
+        "supportId": null,
+        "panelId": "p1",
+        "reason": "属于正在分析的曲线面板的横轴定义，虽未口播但为读图必要信息。"
+      },
+      {
+        "id": "f3",
+        "visible": true,
+        "scope": "panel",
+        "supportId": null,
+        "panelId": "p1",
+        "reason": "老师明确提及“红细胞里头有这个...group one”并描述其速率快，对应此曲线。"
+      },
+      {
+        "id": "f4",
+        "visible": true,
+        "scope": "panel",
+        "supportId": null,
+        "panelId": "p1",
+        "reason": "老师明确提及“肝细胞里头是有这个group two”，对应此曲线。"
+      },
+      {
+        "id": "f5",
+        "visible": true,
+        "scope": "panel",
+        "supportId": null,
+        "panelId": "p1",
+        "reason": "老师明确提及“simple diffusion...速率呢增加的是非常非常的缓慢”，对应此直线。"
+      },
+      {
+        "id": "f6",
+        "visible": true,
+        "scope": "panel",
+        "supportId": null,
+        "panelId": "p1",
+        "reason": "属于正在分析的酶动力学曲线面板上的可见参数标注（Km, Vmax），无需老师念出即属于面板事实。"
+      },
+      {
+        "id": "f7",
+        "visible": true,
+        "scope": "direct",
+        "supportId": "s1",
+        "panelId": null,
+        "reason": "图下方的总结性文字，其中“转运速率强”由老师口语中的速率对比直接支持；“通透酶特性”和“特异性”虽未展开讲，但作为幻灯片可见结论文本予以保留。"
+      }
+    ]
+  }
+}

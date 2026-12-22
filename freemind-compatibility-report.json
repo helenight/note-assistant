@@ -1,0 +1,32 @@
+{
+  "checked_at": "2026-10-11",
+  "installed_application": "FreeMind 1.0.1",
+  "store_package_version": "1.101.9.0",
+  "workflow": "Opened in installed FreeMind, inspected notes and arrows, saved as a separate map, reparsed and compared preserved fields.",
+  "map_version": "1.0.1",
+  "counts": {
+    "nodes": 11,
+    "node_notes": 3,
+    "arrowlinks": 1
+  },
+  "checks": {
+    "node_ids": true,
+    "text": true,
+    "parent": true,
+    "position": true,
+    "folded": true,
+    "link": true,
+    "notes": true,
+    "arrows": true,
+    "icons": true,
+    "sup": true,
+    "sub": true
+  },
+  "passed": true,
+  "export_rules": [
+    "Use native <map version=\"1.0.1\"> as the first bytes, without XML declaration or BOM.",
+    "Use short TEXT nodes and richcontent TYPE=NOTE for explanation, conditions and plain-text citations.",
+    "Use arrowlink for direction; retain relationship labels in node notes.",
+    "Unicode superscripts/subscripts or simple HTML sup/sub are covered; complex editable formulas and automatic round-trip synchronization are not covered."
+  ]
+}

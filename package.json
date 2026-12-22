@@ -1,0 +1,104 @@
+{
+  "name": "course-note-assistant",
+  "productName": "学习笔记助手",
+  "version": "2.4.0",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/helenight/note-assistant.git"
+  },
+  "description": "本机课程资料校对与知识块笔记工作台",
+  "author": "Note Assistant",
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "start": "electron .",
+    "dev": "npm run build && electron .",
+    "test:worker": "node scripts/python.cjs -m unittest discover -s tests -p test_*.py",
+    "test:desktop": "node tests/desktop-smoke.cjs",
+    "test:cloud": "node --test tests/cloud-provider.test.cjs",
+    "test:cloud-desktop": "node tests/cloud-desktop.cjs",
+    "test:features-desktop": "node tests/features-desktop.cjs",
+    "test:updates": "node --test tests/updates.test.cjs",
+    "pack:worker": "node scripts/pack-worker.cjs",
+    "pack": "npm run pack:worker && npm run build && electron-builder --win --dir",
+    "dist": "npm run pack:worker && npm run build && electron-builder --win nsis",
+    "test:workflow-desktop": "node tests/workflow-desktop.cjs",
+    "test:proofread-desktop": "node tests/proofread-desktop.cjs",
+    "test:release": "node scripts/test-release.cjs",
+    "test:automation-desktop": "node tests/automation-desktop.cjs",
+    "test:automation": "node --test tests/math-export.test.cjs",
+    "test:materials-desktop": "node tests/materials-desktop.cjs",
+    "test:atomic-desktop": "node tests/atomic-review-desktop.cjs",
+    "version:set": "node scripts/set-version.cjs",
+    "test:version": "node --test tests/version.test.cjs"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "@tanstack/react-virtual": "^3.14.24",
+    "@tiptap/core": "3.31.4",
+    "@tiptap/pm": "3.31.4",
+    "@tiptap/react": "3.31.4",
+    "@tiptap/starter-kit": "3.31.4",
+    "@xyflow/react": "^12.10.0",
+    "katex": "0.19.0",
+    "lucide-react": "^0.577.0",
+    "music-metadata": "12.1.1",
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "babel-plugin-react-compiler": "^1.0.0",
+    "electron": "44.7.0",
+    "electron-builder": "26.15.3",
+    "playwright": "^1.58.2",
+    "typescript": "^5.9.3",
+    "vite": "8.3.4"
+  },
+  "build": {
+    "protocols": [
+      {
+        "name": "学习笔记助手知识卡片",
+        "schemes": [
+          "note-assistant"
+        ]
+      }
+    ],
+    "appId": "local.course.noteassistant",
+    "asar": true,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "desktop/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/python/note-worker",
+        "to": "python/note-worker"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "signAndEditExecutable": true,
+      "icon": "resources/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false,
+      "createDesktopShortcut": true
+    },
+    "artifactName": "NoteAssistant-${version}-Setup.${ext}",
+    "electronDist": "node_modules/electron/dist"
+  }
+}

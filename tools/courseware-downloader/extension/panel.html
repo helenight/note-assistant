@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>课件下载器</title><link rel="stylesheet" href="panel.css"></head>
+<body>
+  <main>
+    <header><div class="brand">↧</div><div><p class="eyebrow">中国农业大学 · 教学平台</p><h1>课件下载器</h1></div><span class="local-badge">浏览器内处理</span></header>
+    <section class="connection">
+      <label for="course-url">课件预览地址</label>
+      <div class="url-row"><input id="course-url" type="url" spellcheck="false" value="" placeholder="https://jx.cau.edu.cn/meol/common/script/preview/download_preview.jsp?..."><button id="open-course" class="secondary">打开课件页</button></div>
+      <div class="toolbar"><span id="course-title">正在连接课件页面…</span><button id="back-course" class="text-button">回到课件</button><button id="scan" class="secondary">重新检测</button></div>
+    </section>
+    <div id="status" role="status" aria-live="polite">准备检测</div>
+    <section id="job" class="job" hidden><div><strong id="job-label">正在处理</strong><span id="job-detail"></span><button id="cancel" class="text-button">取消</button></div><progress id="progress" max="100" value="0"></progress></section>
+    <section class="card"><div class="section-title"><div><h2>原文件与 PDF 预览</h2><p>先验证文件格式，再保存；不会把权限提示网页当成 PPT。</p></div><span id="file-count" class="count">0 个入口</span></div><div id="files" class="file-list"></div></section>
+    <section class="card"><div class="section-title"><div><h2>幻灯片预览</h2><p>原文件不可用时，可将这些页面保存为 PDF，或合成 PPTX（整页图片）。</p></div><span id="page-count" class="count">0 页</span></div><div id="preview-hint" class="hint">尚未发现可读取的幻灯片图片。</div><div id="pages" class="pages"></div><div class="export-row"><label><input id="all-pages" type="checkbox" checked> 全选</label><div><button id="export-pdf" class="secondary" disabled>保存预览 PDF</button><button id="export-pptx" disabled>导出 PPTX（整页图片）</button></div></div></section>
+    <details class="help"><summary>未检测到文件，或预览页数不完整？</summary><p>请先回到课件页，确认它已经登录并且能正常查看课件，然后返回这里重新检测。尚未加载的预览页，需要在课件页滚动或翻页后再检测；已收集的页面会保留。工具只使用页面实际提供的地址，不推测隐藏下载接口。</p><p>“您无权下载”表示平台拒绝当前请求：登录失效时重新登录；仍然出现时，需要课程教师或平台管理员开放相应权限。预览图片版保留页面外观，文字、图表不会变成原生可编辑对象。</p></details>
+    <footer>文件保存在浏览器的下载位置。无需 AI 服务，无需填写账号、密码或 Cookie。</footer>
+  </main>
+  <script src="collector.js"></script><script src="formats.js"></script><script src="panel.js"></script>
+</body></html>

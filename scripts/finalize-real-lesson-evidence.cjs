@@ -1,0 +1,19 @@
+// Summarize the persisted completed run; no app/model calls or note edits.
+const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
+const root=path.resolve(__dirname,'..'),delivery=path.join(root,'output/real-lesson-20261015');
+const location=JSON.parse(fs.readFileSync(path.join(delivery,'run-location.json'),'utf8')),out=location.out;
+const data=JSON.parse(fs.readFileSync(path.join(out,'lesson.json'),'utf8')),notes=JSON.parse(fs.readFileSync(path.join(out,'notes-result.json'),'utf8'));
+const jobs=JSON.parse(fs.readFileSync(path.join(out,'provider-jobs.json'),'utf8')),audio=jobs.find(j=>j.action==='audio'),network=JSON.parse(fs.readFileSync(path.join(out,'network.json'),'utf8'));
+assert.equal(data.automaticNotes.state,'ready');assert(data.blocks.length);assert(data.materials.filter(m=>m.kind!=='audio').every(m=>m.pipeline?.state==='ready'));
+assert(!fs.existsSync(path.join(location.library,'provider-key.enc')),'The isolated library must not retain the provider credential');
+for(const extension of ['html','md','pdf','docx','mm'])assert(fs.statSync(path.join(delivery,'跨膜运输·应用自动生成原稿.'+extension)).size>100);
+const report={version:'0.3.18',initialVersion:'0.3.17',packaged:true,sourceFiles:4,syntheticSources:false,startedAt:new Date(Number(out.split('-').at(-1))).toISOString(),completedAt:new Date(fs.statSync(path.join(out,'lesson.json')).mtimeMs).toISOString(),lessonId:location.lessonId,courseId:location.courseId,cards:data.blocks.length,summaryCount:notes.summary.length,manualSourceConfirmations:0,manualDraftAdoptions:0,manualContentEdits:0,materials:data.materials.map(m=>({id:m.id,name:m.name,role:m.materialRole?.role,kind:m.kind,pipeline:m.pipeline,pdfInfo:m.pdfInfo,linkedAudioId:m.linkedAudioId,segmentCount:m.segments?.length})),audioVerification:{jobId:audio?.id,status:audio?.status||'not started',error:audio?.error,usage:audio?.usage,adopted:!!audio?.adopted,method:'Full recording independently retranscribed for auditing; the original Word transcript was not overwritten'},knownJobStandardPriceEstimate:jobs.reduce((sum,j)=>sum+(j.cost||0),0),unpricedJobs:jobs.filter(j=>j.cost===null).map(j=>({id:j.id,action:j.action,status:j.status,receivedUsage:j.usage,reservedUpperBound:j.reserved})),providerInvoiceQueried:false,actualNetworkCalls:network.length,quality:notes.quality,formalLibraryWritten:false,formalCourseRecordsRead:false,formalSettingsReadOnly:true,temporaryEncryptedCredentialsRemoved:true,output:delivery,isolatedLibrary:location.library};
+report.readingBrowserStateRetained=fs.existsSync(path.join(location.library,'Local State'));
+report.providerKeyPresent=false;
+report.contentAcceptance='failed';
+report.contentReport=path.join(delivery,'笔记内容核查报告.md');
+report.originalCredentialCopiesRemovedAtCloudRunCompletion=true;
+for(const folder of [out,delivery,path.join(root,'verification/real-lesson-20261015')])fs.writeFileSync(path.join(folder,'generation-report.json'),JSON.stringify(report,null,2));
+const called={};for(const r of network){const key=r.model||r.route.replace(/[a-f0-9-]{25,}/gi,'<id>');called[key]=(called[key]||0)+1;}fs.writeFileSync(path.join(delivery,'network-summary.json'),JSON.stringify(called,null,2));
+const launcher='@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\nset "NOTE_ASSISTANT_TEST_MODE=1"\r\nset "NOTE_ASSISTANT_PAUSE_AUTOMATION=1"\r\nset "NOTE_ASSISTANT_DATA_DIR='+location.library+'"\r\nstart "" "'+path.join(root,'release/v0.3.18/win-unpacked/学习笔记助手.exe')+'"\r\nendlocal\r\n';fs.writeFileSync(path.join(delivery,'打开本次实测应用.cmd'),launcher,'utf8');
+console.log(JSON.stringify({cards:report.cards,summary:report.summaryCount,knownEstimate:report.knownJobStandardPriceEstimate,unpricedJobs:report.unpricedJobs.length,requests:network.length,quality:report.quality,models:called},null,2));

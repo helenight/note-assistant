@@ -1,0 +1,26 @@
+node_modules/
+dist/
+release/
+.venv/
+.local-data/
+.test-artifacts/
+.build/
+resources/python/
+backups/
+output/
+verification/
+reimport-v1.1.0/
+.impeccable/
+.playwright-mcp/
+.skill-src/
+NVIDIA Corporation/
+__pycache__/
+*.pyc
+*.spec
+*.log
+*.bundle
+*.enc
+.env
+.env.*
+Thumbs.db
+.DS_Store

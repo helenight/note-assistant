@@ -1,0 +1,360 @@
+// Pure coverage and source-id helpers for study_notes_v1.
+//
+// The old route treated a textbook section as the smallest coverage unit and
+// dropped anything the textbook alignment could not place. This module keeps
+// every confirmed classroom segment: textbook sections and the explicit
+// "课堂补充（未对应教材节）" label are both coverage units. The functions here
+// never call a model and never touch the database.
+const promptContract = require('./prompt-contract.cjs');
+
+const LIMITS = promptContract.STUDY_NOTE.limits;
+const SUPPLEMENT = '课堂补充（未对应教材节）';
+const KNOWLEDGE = /(机制|功能|结构|步骤|定义|分类|特点|作用|过程|原理|调节|通路|蛋白|细胞|离子|反应|信号|受体|基因|代谢|酶|膜|实验|比较|区别)/;
+
+const OMMISSION_REASONS = new Set([
+  '课程事务', '考试说明', '点名/寒暄', '闲聊', '重复内容', '与知识无关',
+]);
+const KINDS = new Set(['概念', '结构', '功能', '机制', '比较', '实验', '推导', '例题', '待确认']);
+
+function textOf(source) {
+  return String(source && (source.cleanText || source.text) || '').trim();
+}
+
+function visibleChars(value) {
+  return Array.from(String(value || '').replace(/\s+/g, '')).length;
+}
+
+// Strip only machine markers ("第 4 段", leading numbering, slash paths) while
+// keeping the textbook leaf name or the explicit supplement label.
+function partKey(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  if (!/第[一二三四五六七八九十0-9]+[节章]|\s\/\s|·\s*第\s*\d+\s*段/.test(raw)) return raw;
+  const pieces = raw.split('/').map(part => part.trim()).filter(Boolean);
+  let last = pieces[pieces.length - 1] || raw;
+  last = last.replace(/[（(][一二三四五六七八九十0-9]+[）)]\s*/g, '')
+    .replace(/^[一二三四五六七八九十]+[、.]\s*/, '')
+    .replace(/^\d+[.．、]\s*/, '')
+    .replace(/^[①②③④⑤⑥⑦⑧⑨⑩]\s*/, '')
+    .replace(/^第[一二三四五六七八九十]+[节章]\s*/, '')
+    .replace(/[·\s]*第\s*\d+\s*段\s*$/, '')
+    .trim();
+  return last || raw;
+}
+
+function isTextbookLabel(label) {
+  const key = partKey(label);
+  if (!key || key === SUPPLEMENT) return false;
+  if (/^课堂补充/.test(key)) return false;
+  if (/^第\s*\d+\s*段讲解/.test(key)) return false;
+  return /第[一二三四五六七八九十]+[节章]|\s\/\s/.test(String(label || ''));
+}
+
+function timingOf(source) {
+  const start = Number(source && source.start);
+  const end = Number(source && source.end);
+  return {
+    start: Number.isFinite(start) ? start : null,
+    end: Number.isFinite(end) ? end : null,
+  };
+}
+
+function coverageUnits(lecture, {chars = 1400, gap = 120} = {}) {
+  const units = [];
+  let current = null;
+  for (const source of Array.isArray(lecture) ? lecture : []) {
+    const text = textOf(source);
+    if (!text) continue;
+    const label = partKey(source.sectionTitle) || SUPPLEMENT;
+    const times = timingOf(source);
+    const split = current && (
+      current.label !== label ||
+      current.chars + text.length > chars ||
+      (times.start !== null && current.end !== null && times.start - current.end > gap)
+    );
+    if (!current || split) {
+      current = {
+        id: 'u' + (units.length + 1),
+        label,
+        textbook: isTextbookLabel(source.sectionTitle) && label !== SUPPLEMENT,
+        ids: [],
+        parts: [],
+        chars: 0,
+        start: times.start,
+        end: times.end,
+      };
+      units.push(current);
+    }
+    current.ids.push(source.id);
+    current.parts.push(text);
+    current.chars += text.length;
+    if (times.start !== null) current.start = current.start === null ? times.start : Math.min(current.start, times.start);
+    if (times.end !== null) current.end = current.end === null ? times.end : Math.max(current.end, times.end);
+  }
+  return units.map(unit => ({
+    id: unit.id,
+    label: unit.label,
+    textbook: unit.textbook,
+    ids: unit.ids.slice(),
+    text: unit.parts.join('\n'),
+    start: unit.start,
+    end: unit.end,
+  }));
+}
+
+function unitMap(units) {
+  const map = new Map();
+  for (const unit of units) map.set(unit.id, unit.ids.slice());
+  return map;
+}
+
+function expandIds(values, unitIds, allowed) {
+  const out = [];
+  for (const value of Array.isArray(values) ? values : []) {
+    if (typeof value !== 'string') continue;
+    const expanded = unitIds.has(value) ? unitIds.get(value) : [value];
+    for (const id of expanded) if (allowed.has(id) && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+function clusters(notes, units, {size = 2, maxChars = 3600} = {}) {
+  const unitIds = unitMap(units);
+  const allowed = new Set(units.flatMap(unit => unit.ids));
+  const groups = [];
+  let current = [], chars = 0;
+  for (const note of Array.isArray(notes) ? notes : []) {
+    const ids = expandIds(note.sourceIds, unitIds, allowed);
+    const own = ids.reduce((sum, id) => {
+      const unit = units.find(value => value.ids.includes(id));
+      return sum + (unit ? unit.text.length / Math.max(1, unit.ids.length) : 0);
+    }, 0);
+    if (current.length && (current.length >= size || chars + own > maxChars)) {
+      groups.push(current); current = []; chars = 0;
+    }
+    current.push(note); chars += own;
+    // A note too large for a group still gets its own group.
+    if (own > maxChars && current.length === 1) { groups.push(current); current = []; chars = 0; }
+  }
+  if (current.length) groups.push(current);
+  return groups;
+}
+
+function looksLikeKnowledge(text) {
+  const value = String(text || '');
+  if (value.length < 160) return false;
+  return KNOWLEDGE.test(value);
+}
+
+function normalizeOutline(outline, {
+  units, lectureIds, minNotes = 12, maxNotes = 18, lectureChars = 0,
+} = {}) {
+  const allowed = lectureIds instanceof Set ? lectureIds : new Set(lectureIds || []);
+  const unitIds = unitMap(units || []);
+  const notes = [];
+  const seen = new Set();
+  const issues = [];
+  for (const raw of Array.isArray(outline && outline.notes) ? outline.notes : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const title = String(raw.title || '').trim();
+    const key = String(raw.key || '').trim();
+    const kind = KINDS.has(raw.kind) ? raw.kind : '概念';
+    const sourceIds = expandIds(raw.sourceIds, unitIds, allowed);
+    if (!title || !sourceIds.length) { issues.push({ code: 'invalid-note', key, title }); continue; }
+    const unique = seen.has(key) ? key + '-' + (notes.length + 1) : key || 'n' + (notes.length + 1);
+    seen.add(unique);
+    notes.push({
+      key: unique,
+      title,
+      objective: String(raw.objective || '').trim(),
+      kind,
+      textbookSection: String(raw.textbookSection || '').trim(),
+      sourceIds,
+    });
+  }
+  const omitted = [];
+  const rejectedOmissions = [];
+  for (const raw of Array.isArray(outline && outline.omissions) ? outline.omissions : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const reason = String(raw.reason || '').trim();
+    const ids = expandIds(raw.sourceIds, unitIds, allowed);
+    const text = (units || []).filter(unit => unit.ids.some(id => ids.includes(id))).map(unit => unit.text).join('\n');
+    if (!ids.length || !OMMISSION_REASONS.has(reason)) {
+      rejectedOmissions.push({ sourceIds: ids, reason, code: 'invalid-omission' });
+      continue;
+    }
+    if (looksLikeKnowledge(text) && !['考试说明', '课程事务'].includes(reason)) {
+      rejectedOmissions.push({ sourceIds: ids, reason, code: 'knowledge-omission' });
+      continue;
+    }
+    omitted.push({ sourceIds: ids, reason });
+  }
+  // More than maxNotes: merge adjacent notes under the same textbook section.
+  while (notes.length > maxNotes) {
+    let index = -1;
+    for (let i = 0; i < notes.length - 1; i += 1) {
+      if (notes[i].textbookSection && notes[i].textbookSection === notes[i + 1].textbookSection) { index = i; break; }
+    }
+    if (index < 0) index = notes.length - 2;
+    const target = notes[index], extra = notes[index + 1];
+    target.sourceIds = [...new Set([...target.sourceIds, ...extra.sourceIds])];
+    target.objective = target.objective || extra.objective;
+    notes.splice(index + 1, 1);
+  }
+  const assigned = new Set(notes.flatMap(note => note.sourceIds));
+  const omittedIds = new Set(omitted.flatMap(item => item.sourceIds));
+  const unassigned = [...allowed].filter(id => !assigned.has(id) && !omittedIds.has(id));
+  const incomplete = notes.length < minNotes && lectureChars > 6000;
+  return {
+    throughLine: String(outline && outline.throughLine || '').trim(),
+    bigQuestion: String(outline && outline.bigQuestion || '').trim(),
+    questionChain: (Array.isArray(outline && outline.questionChain) ? outline.questionChain : []).filter(value => typeof value === 'string' && value.trim()).slice(0, 8),
+    notes,
+    omissions: omitted,
+    rejectedOmissions,
+    unassigned,
+    issues,
+    incomplete,
+    reason: incomplete ? `只规划了 ${notes.length} 条笔记，少于 ${minNotes} 条` : '',
+  };
+}
+
+function normalizeSourceIds(block, {allowedSourceIds, unitIds, lectureIds, fallbackIds = []} = {}) {
+  const allowed = allowedSourceIds instanceof Set ? allowedSourceIds : new Set(allowedSourceIds || []);
+  const lecture = lectureIds instanceof Set ? lectureIds : new Set(lectureIds || []);
+  const units = unitIds instanceof Map ? unitIds : new Map(Object.entries(unitIds || {}));
+  const expanded = expandIds(block && block.sourceIds, units, allowed);
+  const keep = expanded.filter(id => allowed.has(id));
+  const outOfRange = expanded.length - keep.length;
+  const withLecture = keep.some(id => lecture.has(id));
+  if (!withLecture) {
+    for (const id of fallbackIds) if (allowed.has(id) && lecture.has(id) && !keep.includes(id)) { keep.push(id); break; }
+  }
+  return { sourceIds: keep, outOfRange, lacksLecture: !keep.some(id => lecture.has(id)) };
+}
+
+function mergeShortNotes(blocks, {minChars = 150, maxNotes = 18} = {}) {
+  const list = Array.isArray(blocks) ? blocks.slice() : [];
+  const merges = [];
+  for (let index = 0; index < list.length && list.length > 1; index += 1) {
+    const block = list[index];
+    if (visibleChars(block.text) >= minChars) continue;
+    let targetIndex = -1;
+    for (let distance = 1; distance < list.length && targetIndex < 0; distance += 1) {
+      for (const candidate of [index - distance, index + distance]) {
+        if (candidate < 0 || candidate >= list.length || candidate === index) continue;
+        if (!block.textbookSection || !list[candidate].textbookSection || block.textbookSection === list[candidate].textbookSection) { targetIndex = candidate; break; }
+      }
+    }
+    if (targetIndex < 0) continue;
+    const target = list[targetIndex], short = list[index];
+    target.text = [String(target.text || '').trimEnd(), '## ' + short.title, String(short.text || '').trim()].filter(Boolean).join('\n\n');
+    target.sourceIds = [...new Set([...(target.sourceIds || []), ...(short.sourceIds || [])])];
+    target.details = [target.details, short.details].filter(Boolean).join('\n\n');
+    target.links = [...(target.links || []), ...(short.links || [])].slice(0, LIMITS.maxLinksPerNote);
+    target.doubts = [...(target.doubts || []), ...(short.doubts || [])];
+    target.cues = [...(target.cues || []), ...(short.cues || [])].slice(0, LIMITS.maxCues);
+    target.questions = [...(target.questions || []), ...(short.questions || [])].slice(0, LIMITS.maxQuestions);
+    target.terms = [...(target.terms || []), ...(short.terms || [])].slice(0, LIMITS.maxTerms);
+    merges.push({ from: short.title, into: target.title, chars: visibleChars(short.text) });
+    list.splice(index, 1); index -= 1;
+  }
+  while (list.length > maxNotes) {
+    let index = -1;
+    for (let i = 0; i < list.length - 1; i += 1) {
+      if (list[i].textbookSection && list[i].textbookSection === list[i + 1].textbookSection) { index = i; break; }
+    }
+    if (index < 0) index = list.length - 2;
+    const target = list[index], extra = list[index + 1];
+    target.text = [String(target.text || '').trimEnd(), '## ' + extra.title, String(extra.text || '').trim()].filter(Boolean).join('\n\n');
+    target.sourceIds = [...new Set([...(target.sourceIds || []), ...(extra.sourceIds || [])])];
+    target.details = [target.details, extra.details].filter(Boolean).join('\n\n');
+    target.links = [...(target.links || []), ...(extra.links || [])];
+    merges.push({ from: extra.title, into: target.title, chars: visibleChars(extra.text), overflow: true });
+    list.splice(index + 1, 1);
+  }
+  return { blocks: list, merges };
+}
+
+// A writer often cites the segments it quoted rather than every segment of the
+// textbook section it covered. When that section already has a note, the
+// missing segments belong to that note; writing a second card for the same
+// section duplicates it and pushes the lesson past the 18-note limit. Attach
+// them to the most relevant existing note before asking the model for repair.
+function attachUnassigned(blocks, units, unassigned) {
+  const missing = new Set(Array.isArray(unassigned) ? unassigned : []);
+  const attached = [];
+  for (const unit of Array.isArray(units) ? units : []) {
+    const ids = unit.ids.filter(id => missing.has(id));
+    if (!ids.length) continue;
+    const candidates = (Array.isArray(blocks) ? blocks : [])
+      .filter(block => (block.sourceIds || []).some(id => unit.ids.includes(id)));
+    if (!candidates.length) continue;
+    const probe = String(unit.text || '');
+    const target = candidates
+      .map(block => {
+        const text = String(block.title || '') + String(block.core || '');
+        const shingles = new Set();
+        for (let index = 0; index < text.length - 1; index += 1) {
+          const pair = text.slice(index, index + 2);
+          if (/^[一-龥]{2}$/.test(pair)) shingles.add(pair);
+        }
+        let score = 0;
+        for (const pair of shingles) if (probe.includes(pair)) score += 1;
+        return { block, score };
+      })
+      .sort((a, b) => b.score - a.score)[0].block;
+    target.sourceIds = [...new Set([...(target.sourceIds || []), ...ids])];
+    for (const id of ids) missing.delete(id);
+    attached.push({ unit: unit.id, block: target.key, ids: ids.slice() });
+  }
+  return { attached, unassigned: [...missing] };
+}
+
+function coverageAudit(blocks, units, omissions, lectureIds) {
+  const lecture = lectureIds instanceof Set ? lectureIds : new Set(lectureIds || []);
+  const assigned = new Set((blocks || []).flatMap(block => block.sourceIds || []).filter(id => lecture.has(id)));
+  const omitted = new Set((omissions || []).flatMap(item => item.sourceIds || []).filter(id => lecture.has(id)));
+  const unassigned = [...lecture].filter(id => !assigned.has(id) && !omitted.has(id));
+  const unitRows = (units || []).map(unit => {
+    const noteKeys = (blocks || []).filter(block => (block.sourceIds || []).some(id => unit.ids.includes(id))).map(block => block.key);
+    const assignedHere = unit.ids.filter(id => assigned.has(id)).length;
+    const omittedHere = unit.ids.filter(id => omitted.has(id)).length;
+    return {
+      id: unit.id,
+      label: unit.label,
+      textbook: !!unit.textbook,
+      noteKeys,
+      status: assignedHere ? 'covered' : omittedHere === unit.ids.length ? 'omitted' : 'unassigned',
+    };
+  });
+  const total = lecture.size;
+  const covered = [...lecture].filter(id => assigned.has(id)).length;
+  return {
+    version: 1,
+    rate: total ? covered / total : 0,
+    coveredSegments: covered,
+    omittedSegments: [...lecture].filter(id => omitted.has(id)).length,
+    totalSegments: total,
+    units: unitRows,
+    omissions: (omissions || []).map(item => ({ sourceIds: item.sourceIds.slice(), reason: item.reason })),
+    unassigned,
+  };
+}
+
+module.exports = {
+  SUPPLEMENT,
+  OMMISSION_REASONS,
+  partKey,
+  isTextbookLabel,
+  visibleChars,
+  coverageUnits,
+  unitMap,
+  expandIds,
+  clusters,
+  normalizeOutline,
+  normalizeSourceIds,
+  mergeShortNotes,
+  attachUnassigned,
+  coverageAudit,
+};

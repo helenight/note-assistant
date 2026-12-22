@@ -1,0 +1,12 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const { zip } = require('./extension/formats.js');
+const root = __dirname;
+const files = fs.readdirSync(path.join(root, 'extension')).sort().map(name => [name, fs.readFileSync(path.join(root, 'extension', name))]);
+files.push(['使用说明.md', fs.readFileSync(path.join(root, 'README.md'))]);
+files.push(['开始使用.html', fs.readFileSync(path.join(root, '开始使用.html'))]);
+if (fs.existsSync(path.join(root, '工具界面.png'))) files.push(['工具界面.png', fs.readFileSync(path.join(root, '工具界面.png'))]);
+const out = path.join(root, 'dist', '课程PPT下载器-1.0.0.zip');
+fs.mkdirSync(path.dirname(out), { recursive: true });
+fs.writeFileSync(out, zip(files));
+console.log(out);

@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "课件下载器 · 中国农业大学",
+  "version": "1.0.0",
+  "description": "在已登录的教学平台页面中检测课件，下载原文件或导出可读取的预览页面。",
+  "permissions": ["activeTab", "scripting", "downloads"],
+  "host_permissions": ["https://jx.cau.edu.cn/*", "http://jx.cau.edu.cn/*"],
+  "action": {"default_title": "下载当前课件"},
+  "background": {"service_worker": "background.js"},
+  "icons": {"128": "icon.png"}
+}

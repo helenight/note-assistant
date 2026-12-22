@@ -1,0 +1,30 @@
+// Read the real saved cards in the packaged app. No credentials or model calls.
+const {_electron:electron}=require('playwright'),firstWindow=require('../tests/electron-window.cjs');
+const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
+const root=path.resolve(__dirname,'..'),out=process.argv[2]?path.resolve(process.argv[2]):path.join(root,'output/real-lesson-20261015');
+const location=JSON.parse(fs.readFileSync(path.join(out,'run-location.json'),'utf8'));
+const report=JSON.parse(fs.readFileSync(path.join(out,'generation-report.json'),'utf8')),version=report.version||'0.3.18';
+const audit=path.join(root,path.basename(out)==='real-lesson-v0319'?'verification/real-lesson-v0319':'verification/real-lesson-20261015');
+const exe=path.join(root,'release/v'+version+'/win-unpacked/学习笔记助手.exe');process.env.NOTE_ASSISTANT_TEST_EXE=exe;
+const env={...process.env,NOTE_ASSISTANT_TEST_MODE:'1',NOTE_ASSISTANT_DATA_DIR:location.library,NOTE_ASSISTANT_PAUSE_AUTOMATION:'1'};delete env.ELECTRON_RUN_AS_NODE;
+let app,page;const checks=[],errors=[],limitations=[];
+const request=(method,params={})=>page.evaluate(({method,params})=>window.noteAssistant.request(method,params),{method,params});
+async function jump(id){await app.evaluate(({app},id)=>app.emit('second-instance',{},['note-assistant://card/'+id]),id);await page.locator('#block-'+id+'.selected').waitFor();}
+async function capture(name){await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));await app.evaluate(async({BrowserWindow},filename)=>{const image=await BrowserWindow.getAllWindows()[0].webContents.capturePage();process.getBuiltinModule('fs').writeFileSync(filename,image.toPNG());},path.join(out,name));}
+(async()=>{try{
+ app=await electron.launch({executablePath:exe,args:[],env,timeout:60000});page=await firstWindow(app);page.setDefaultTimeout(20000);page.on('pageerror',e=>errors.push(e.message));
+ await app.evaluate(({BrowserWindow})=>{globalThis.__readingCalls=0;globalThis.fetch=async()=>{globalThis.__readingCalls++;throw Error('Network disabled for read-only verification');};const w=BrowserWindow.getAllWindows()[0];w.setSize(1720,1080);w.webContents.setBackgroundThrottling(false);w.show();w.focus();});
+ await page.getByRole('button',{name:'设置',exact:true}).waitFor();const before=await request('lesson.get',{lessonId:location.lessonId}),jobs=await request('cloud.list',{target:location.lessonId});assert.equal(before.blocks.length,report.cards);assert.equal(before.automaticNotes.state,'ready');
+ for(const i of [0,Math.floor(before.blocks.length/2),before.blocks.length-1]){await jump(before.blocks[i].id);await capture('应用卡片-'+String(i+1).padStart(2,'0')+'.png');}
+ for(const [pattern,name] of [[/GLUT|葡萄糖转运蛋白/,'应用曲线卡片.png'],[/Notch/,'应用信号卡片.png']]){const b=before.blocks.find(b=>pattern.test(b.title)||pattern.test(JSON.stringify(b.content)));if(b){await jump(b.id);await capture(name);}}
+ checks.push('The real packaged app reopens the same saved cards; first, middle, last and targeted figure cards captured.');
+ const first=before.blocks[0],associated=before.blocks.find(b=>b.links?.length);assert(associated,'The actual generated cards contain an association');const target=associated.links[0];await jump(associated.id);await page.locator('#block-'+associated.id+' .card-association').getByRole('button',{name:target.title,exact:true}).click();await page.locator('#block-'+target.targetId+'.selected').waitFor();checks.push('A generated cross-card association opens its exact target card.');
+ await page.getByRole('button',{name:'课程导图',exact:true}).click();await page.locator('.react-flow__node').first().waitFor();const map=await request('card.map',{courseId:location.courseId}),card=map.nodes.find(n=>n.blockId===first.id);await page.locator('.react-flow__node[data-id="'+card.parentId+'"]').click();const leaf=page.locator('.react-flow__node[data-id="'+first.id+'"]');await leaf.waitFor();
+ // Wait for React Flow's fit-to-view animation to settle before pointer input.
+ let previous=null,stable=0;for(let i=0;i<20&&stable<4;i++){const b=await leaf.boundingBox();const value=JSON.stringify(b);stable=value===previous?stable+1:0;previous=value;await new Promise(resolve=>setTimeout(resolve,100));}
+ await capture('应用课程导图.png');try{await leaf.getByText(first.title,{exact:true}).click();await page.locator('#block-'+first.id+'.selected').waitFor();checks.push('The separate course mind map expands its group and opens the actual saved card.');}catch(error){limitations.push('Pointer navigation from the real map leaf did not complete: '+String(error));await capture('应用导图跳转检查.png');await jump(first.id);}
+ await page.getByRole('button',{name:'复习摘要',exact:true}).click();await page.getByRole('heading',{name:'复习摘要',exact:true}).waitFor();const expectedSummary=JSON.parse(fs.readFileSync(path.join(out,'notes-result.json'),'utf8')).summary.length,deadline=Date.now()+20000;while(await page.locator('.note-page article.knowledge-block').count()!==expectedSummary){if(Date.now()>deadline)throw Error('Saved summary entries did not load');await new Promise(resolve=>setTimeout(resolve,100));}await capture('应用复习摘要.png');
+ const after=await request('lesson.get',{lessonId:location.lessonId}),afterJobs=await request('cloud.list',{target:location.lessonId});assert.deepEqual(after.blocks,before.blocks);assert.deepEqual(after.summary,before.summary);assert.equal(afterJobs.length,jobs.length);assert.equal(await app.evaluate(()=>globalThis.__readingCalls),0);assert.equal(errors.length,0);checks.push('Read-only verification changes no cards or summaries and makes no cloud calls.');
+ fs.writeFileSync(path.join(audit,'reading-ui.json'),JSON.stringify({checks,errors,limitations,cloudCalls:0,manualContentEdits:0},null,2));console.log(JSON.stringify({checks:checks.length,cloudCalls:0,errors,limitations}));
+ }finally{if(app){await app.evaluate(({BrowserWindow,app})=>{for(const w of BrowserWindow.getAllWindows())w.destroy();app.quit();}).catch(()=>{});await app.close().catch(()=>{});}}
+})().catch(error=>{console.error(String(error));process.exit(1);});
