@@ -60,6 +60,24 @@ test('courseware and textbook are recognized before pre-proofreading',async()=>{
  assert.ok(calls.indexOf('cloud.adopt:J')<proof);
 });
 
+test('only selected pages are recognized and adopted before ASR and proofread',async()=>{
+ const ref=id=>({id,kind:'pdf',materialRole:{role:'textbook',use:{terms:true,figures:true}},segments:[],pdfInfo:{needsRecognition:1}});
+ const selected=ref('selected'),audio={id:'A',kind:'audio',materialRole:{role:'lecture'},segments:[]};
+ const calls=[];
+ const request=async(method,p)=>{
+   if(method==='lesson.get')return {materials:[audio,ref('excluded'),selected]};
+   if(method==='cloud.job')return {status:'completed'};
+   if(method==='cloud.adopt'){
+     calls.push('adopt:'+p.id);
+     if(p.id==='image'){selected.pdfInfo.needsRecognition=0;selected.segments=[{text:'课件术语'}];}
+     if(p.id==='audio')audio.segments=[{text:'录音'}];
+   }
+ };
+ const cloud={prepare:async p=>{calls.push([p.action,p.materialId,p.referenceIds]);return {id:p.action};},start:async()=>{}};
+ await createAutoPrep({request,cloud,readKey:async()=>true}).run({lessonId:'L',materialIds:['A'],referenceIds:['selected']});
+ assert.deepEqual(calls,[['image','selected',undefined],'adopt:image',['audio','A',['selected']],'adopt:audio',['proofread','A',['selected']],'adopt:proofread']);
+});
+
 test('without a key nothing is launched',async()=>{
  const calls=[];const request=async(method)=>{calls.push(method);return {};};
  const cloud={prepare:async()=>{calls.push('prepare');},start:async()=>{}};

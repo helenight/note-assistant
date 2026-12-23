@@ -1,0 +1,145 @@
+/* Workspace navigation: quiet paper-and-pine reading desk, left aligned. */
+.main > .view-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 30px;
+  padding: 0 40px;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.main > .view-tabs::-webkit-scrollbar { display: none; }
+.main > .view-tabs button {
+  flex: 0 0 auto;
+  padding: 13px 0 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+  font-family: var(--serif);
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.main > .view-tabs button:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink);
+  box-shadow: none;
+}
+.main > .view-tabs button.active {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+.main > .review-subnav {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 26px;
+  padding: 0 40px;
+  background: #F7FAF7;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.main > .review-subnav::-webkit-scrollbar { display: none; }
+.main > .review-subnav button {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 9px 0 8px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+  font-family: var(--serif);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.main > .review-subnav button:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink);
+  box-shadow: none;
+}
+.main > .review-subnav button.active {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+/* Empty notes: a quiet left-aligned starting point with one primary action. */
+.note-page .note-empty .empty {
+  max-width: none;
+  margin: 24px 0 0;
+  padding: 20px 0 8px;
+  text-align: left;
+}
+.note-page .note-empty .empty-icon {
+  margin-bottom: 14px;
+}
+.note-page .note-empty .empty p {
+  margin: 12px 0 20px;
+  max-width: 56ch;
+}
+.note-page .note-empty .empty-actions {
+  justify-content: flex-start;
+  gap: 10px;
+}
+
+/* Keep the sidebar and footer focused on actions and live status. */
+.sidebar .sidebar-footer {
+  display: flex;
+  align-items: center;
+}
+.sidebar .sidebar-footer .trash-shortcut {
+  justify-content: flex-start;
+  padding-left: 0;
+}
+.footer-strip:empty { display: none; }
+.footer-strip > .footer-status {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+@media (max-width: 1150px) {
+  .main > .view-tabs,
+  .main > .review-subnav {
+    padding-left: 26px;
+    padding-right: 26px;
+  }
+}
+@media (max-width: 950px) {
+  .main > .view-tabs,
+  .main > .review-subnav {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .main > .view-tabs { gap: 24px; }
+  .main > .review-subnav { gap: 20px; }
+}
+@media (max-width: 640px) {
+  .main > .view-tabs { gap: 20px; }
+  .main > .view-tabs button { font-size: 14px; }
+  .main > .review-subnav { gap: 18px; }
+  .main > .review-subnav button { font-size: 12px; }
+  .note-page .note-empty .empty-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+}

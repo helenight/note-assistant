@@ -55,14 +55,15 @@ class ProofreadTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.decide(review,choices,versions)
         self.assertEqual(self.current(),before);self.assertTrue(all(e['state']=='pending' for s in self.call('proofread.list',materialId=before['id'])['segments'] for e in s['edits']))
 
-    def test_ignore_all_resolves_review_without_changing_original_or_version(self):
+    def test_ignore_all_leaves_confirmation_to_user_without_changing_original_or_version(self):
         review=self.adopted();before=self.current()
         review=self.decide(review,[dict(editId=e['id'],decision='ignore') for s in review['segments'] for e in s['edits']])
         self.assertTrue(all(e['state']=='ignored' for s in review['segments'] for e in s['edits']))
         after=self.current()
         self.assertEqual([s['text'] for s in after['segments']],[s['text'] for s in before['segments']])
         self.assertEqual([s['version'] for s in after['segments']],[s['version'] for s in before['segments']])
-        self.assertTrue(all(s['reviewed'] for s in after['segments']),'ignoring every suggestion is the confirmation')
+        self.assertFalse(any(s['reviewed'] for s in after['segments']))
+        self.assertEqual(self.store.notes_store.unreviewed_lecture(self.store,self.lesson['id']),(2,2))
         for span in after['segments']: self.store.confirm_segment(span['id'],span['version'])
         self.assertEqual(self.current()['status'],'confirmed')
 
@@ -170,6 +171,19 @@ class ProofreadTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.store.confirm_segment(span['id'],1)
         self.store.save_segment(span['id'],'人工填写',1);self.store.confirm_segment(span['id'],2)
 
+    def test_transcription_and_proofread_share_selected_reference_pages(self):
+        first=self.import_text('微丝组装（种核）','课件一.txt')
+        second=self.import_text('另一份资料','课件二.txt')
+        audio=self.root/'样例.mp3';audio.write_bytes(b'ID3')
+        recording=self.store.import_material(self.lesson['id'],audio)['materials'][-1]
+        def pages(action, key, ids):
+            snap=self.call('cloud.snapshot',action=action,materialId=recording['id'] if action=='audio' else self.material['id'],referenceIds=ids)
+            return [r['materialId'] for r in snap[key]]
+        for action,key in [('audio','termReferences'),('proofread','referenceEvidence')]:
+            self.assertEqual(pages(action,key,[first['id']]),[first['id']])
+            self.assertEqual(pages(action,key,[]),[])
+            self.assertEqual(pages(action,key,[second['id']]),[second['id']])
+
     def test_audio_bulk_review_is_atomic_and_keeps_times(self):
         audio=self.root/'课堂.mp3';audio.write_bytes(b'ID3');self.material=self.store.import_material(self.lesson['id'],audio)['materials'][-1]
         snap=self.call('cloud.snapshot',action='audio',materialId=self.material['id']);q=self.call('cloud.quote',snapshot=snap,model='fixture',reserved=.1);self.call('cloud.claim',id=q['id']);self.call('cloud.finish',id=q['id'],cost=.01,result={'segments':[dict(page='00:00–00:02',text='第一段',start=.2,end=2.5),dict(page='00:03–00:05',text='第二段',start=3,end=5)]});self.call('cloud.adopt',id=q['id'])
@@ -189,12 +203,41 @@ class ProofreadTests(unittest.TestCase):
             self.assertNotEqual(failed['progress']['stage'],'completed');self.assertEqual(failed['progress']['completedBatches'],1);self.assertEqual(failed['progress']['startedAt'],initial['progress']['startedAt'])
         job,_,_=self.create();self.assertEqual(job['progress']['stage'],'completed');self.assertEqual(job['progress']['completedBatches'],1)
 
-    def test_accept_review_applies_the_edit_and_removes_the_line_from_the_queue(self):
+    def test_accept_review_keeps_other_suggestions_until_last_explicit_completion(self):
         review=self.adopted();span=next(s for s in review['segments'] if any(e['kind']=='文字' for e in s['edits']));edit=next(e for e in span['edits'] if e['kind']=='文字')
         updated=self.call('proofread.accept_review',jobId=review['jobId'],segmentId=span['segmentId'],editId=edit['id'])
         current=self.current()['segments'][0]
-        self.assertEqual(current['text'],'😀神经调节传递信息神经调结。');self.assertEqual(current['reviewed'],1)
+        self.assertEqual(current['text'],'😀神经调节传递信息神经调结。');self.assertEqual(current['reviewed'],0)
         self.assertEqual(next(e['state'] for s in updated['segments'] for e in s['edits'] if e['id']==edit['id']),'accepted')
+        remaining = next(s for s in updated['segments'] if s['segmentId']==span['segmentId'])
+        self.assertFalse(remaining['stale'])
+        self.assertEqual(remaining['edits'][1]['state'], 'pending')
+        self.call('proofread.accept_review', jobId=review['jobId'], segmentId=span['segmentId'], editId=remaining['edits'][1]['id'])
+        current = self.current()['segments'][0]
+        self.assertEqual(current['text'], '😀神经调节传递信息神经调节。')
+        self.assertEqual(current['reviewed'], 1)
+
+    def test_accept_review_uses_second_anchor_and_persists_explanation_proposal(self):
+        result=self.edits()
+        edit=result['segments'][0]['edits'][1]
+        edit.update(after=edit['before'],kind='待确认',confidence='需确认',reason='疑为“神经调节过程”')
+        job,_,_=self.create(result)
+        self.call('cloud.adopt',id=job['id'])
+        review=self.call('proofread.list',materialId=self.material['id'])
+        span=next(s for s in review['segments'] if len(s['edits'])==2)
+        self.call('proofread.accept_review',jobId=job['id'],segmentId=span['segmentId'],editId=span['edits'][1]['id'])
+        self.assertEqual(self.current()['segments'][0]['text'],'😀神经调结传递信息神经调节过程。')
+        self.call('proofread.accept_review',jobId=job['id'],segmentId=span['segmentId'],editId=span['edits'][0]['id'])
+        self.assertEqual(self.current()['segments'][0]['text'],'😀神经调节传递信息神经调节过程。')
+
+    def test_ignore_last_suggestion_does_not_confirm(self):
+        review = self.adopted()
+        edit = next(e for s in review['segments'] for e in s['edits'] if e['kind']=='待确认')
+        self.decide(review, [dict(editId=edit['id'], decision='ignore')])
+        line = self.current()['segments'][1]
+        self.assertFalse(line['reviewed'])
+        self.call('segment.confirm', segmentId=line['id'], expectedVersion=line['version'])
+        self.assertTrue(self.current()['segments'][1]['reviewed'])
 
     def test_pending_proofread_edits_count_as_unreviewed_for_note_gating(self):
         self.adopted()
@@ -211,6 +254,72 @@ class ProofreadTests(unittest.TestCase):
         self.assertEqual(next(e['state'] for s in review['segments'] for e in s['edits'] if e['id']==uncertain['id']),'flagged')
         review=self.decide(review,[dict(editId=uncertain['id'],decision='ignore')])
         self.assertEqual(next(e['state'] for s in review['segments'] for e in s['edits'] if e['id']==uncertain['id']),'ignored')
+
+    def test_missing_response_is_not_a_clean_line(self):
+        result = self.edits()
+        result['segments'][1]['edits'][0]['reason'] = '本批校对结果未完整返回，原文保留。'
+        job, _, _ = self.create(result)
+        self.call('cloud.adopt', id=job['id'])
+        params = dict(materialId=self.material['id'])
+        self.call('review.auto_decide', **params)
+        self.call('review.auto_apply', **params)
+        self.call('review.normalize_segments', items=[], confirmClean=True, **params)
+        line = self.current()['segments'][1]
+        self.assertFalse(line['reviewed'])
+        self.assertIn(line['id'], self.store.notes_store.pending_proofread_segments(self.store, self.material['id']))
+
+    def test_auto_prep_writes_accepted_words_and_preserves_pending_review(self):
+        self.adopted()
+        params = dict(materialId=self.material['id'])
+        self.call('review.auto_decide', **params)
+        self.call('review.auto_apply', **params)
+        self.call('review.normalize_segments', **params, items=[], confirmClean=True)
+        first, second = self.current()['segments']
+        self.assertEqual(first['text'], '😀神经调节传递信息神经调节。')
+        self.assertEqual(first['original'], '😀神经调结传递信息神经调结。')
+        self.assertEqual(first['version'], 2)
+        self.assertTrue(first['reviewed'])
+        self.assertFalse(second['reviewed'])
+        self.assertFalse(any(s['textStale'] for s in self.call('proofread.list', **params)['segments']))
+        self.assertEqual(self.call('review.auto_decide', **params)['accepted'], 0)
+        self.assertEqual(self.call('review.auto_apply', **params)['changed'], 0)
+        self.assertEqual(self.current()['segments'], [first, second])
+
+    def test_uncertain_term_with_real_page_still_requires_a_person(self):
+        ref=self.import_text('术语：神经调节','课件.txt')['segments'][0]
+        edits=self.edits()
+        edit=edits['segments'][0]['edits'][0]
+        edit.update(kind='术语',confidence='需确认',sourceIds=[ref['id']])
+        job,_,_=self.create(edits)
+        self.call('cloud.adopt',id=job['id'])
+        self.call('review.auto_decide',materialId=self.material['id'])
+        self.call('review.auto_apply',materialId=self.material['id'])
+        self.assertEqual(self.current()['segments'][0]['text'],'😀神经调结传递信息神经调节。')
+
+    def test_auto_decide_never_promotes_uncited_terms_to_meet_a_quota(self):
+        self.material = self.import_text('\n\n'.join(['术语待核'] * 25), '多段.txt')
+        edits = [dict(segmentId=s['id'], page=s['page'], edits=[
+            dict(start=0, end=2, before='术语', after='术语甲', kind='术语',
+                 reason='缺少出处', confidence='需确认', sourceIds=[])
+        ]) for s in self.material['segments']]
+        job, _, _ = self.create(dict(segments=edits))
+        self.call('cloud.adopt', id=job['id'])
+        result = self.call('review.auto_decide', materialId=self.material['id'])
+        self.assertEqual((result['accepted'], result['ignored'], result['pending']), (0, 25, 0))
+        self.assertTrue(all(s['text'] == s['original'] for s in self.current()['segments']))
+
+    def test_auto_apply_recovers_only_unmodified_legacy_anchors(self):
+        self.adopted()
+        with self.store.db:
+            self.store.db.execute("UPDATE proofread_edits SET state='accepted' WHERE segment_id=?",
+                                  (self.material['segments'][0]['id'],))
+        params = dict(materialId=self.material['id'])
+        self.assertEqual(self.call('review.auto_apply', **params)['changed'], 1)
+        first = self.current()['segments'][0]
+        self.assertEqual(first['text'], '😀神经调节传递信息神经调节。')
+        self.store.save_segment(first['id'], first['original'], first['version'])
+        self.assertEqual(self.call('review.auto_apply', **params)['changed'], 0)
+        self.assertEqual(self.current()['segments'][0]['text'], first['original'])
 
     def test_auto_decide_accepts_confident_wording_and_keeps_uncertain_edits_for_a_person(self):
         review=self.adopted()

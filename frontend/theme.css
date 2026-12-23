@@ -407,7 +407,7 @@ button:active:not(:disabled), .react-flow__controls-button:active { box-shadow: 
   *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
 
-.brand-icon img { width: 40px; height: 40px; display: block; }
+.brand-icon img { width: 100%; height: 100%; display: block; }
 .proofread-launch{margin:0 10px 16px 0}
 .proofread-batch,.audio-link,.transcript-player{margin:12px 0 18px;padding:16px 20px;border-radius:16px;background:var(--surface);box-shadow:var(--small-raised)}
 .proofread-batch{display:flex;align-items:center;gap:12px;flex-wrap:wrap}

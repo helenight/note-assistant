@@ -2,6 +2,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const {proofreadingBatches,resolveEditsSafely}=require('./proofread.cjs');
+const {buildLessonTerms}=require('./lesson-terms.cjs');
+const {reviewTerminology}=require('./term-review.cjs');
 const {readChatStream}=require('./chat-stream.cjs');
 const {runPdfVision}=require('./pdf-vision.cjs');
 const {runSlideVision}=require('./slide-vision.cjs');
@@ -209,6 +211,11 @@ async function audioDuration(filename) {
 class ServiceError extends Error {
   constructor(message,rejected=false,transient=false){super(message);this.rejected=rejected;this.transient=transient;}
 }
+function inspectionFailure(code,rejected){
+  const issue=new ServiceError('百炼内容检查未通过，请人工核对本批资料，不要重复提交。',rejected,false);
+  issue.providerCode=code;
+  return issue;
+}
 function checkedUrl(value,kind='api') {
   const url=new URL(value);
   if(url.protocol==='http:'&&kind==='result')url.protocol='https:';
@@ -234,6 +241,7 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
       // Billing failures can use HTTP 400 or 403. Inspect only known error
       // codes; never echo the response message (which can contain user data).
       let code='';try{const value=await response.json();const raw=value.error?.code||value.code;if(typeof raw==='string'&&/^[A-Za-z0-9_.-]{1,100}$/.test(raw))code=raw;}catch{}
+      if(code==='data_inspection_failed')throw inspectionFailure(code,response.status>=400&&response.status<500);
       const billing=code==='Arrearage'||code==='isv.OUT_OF_SERVICE';
       const error=new ServiceError(billing?'百炼账户欠费或余额不足，云端暂时无法处理。请在阿里云检查账户余额和欠费状态，服务恢复后点击继续；已有资料和结果已保留。':messages[response.status]||'百炼服务暂时不可用，已返回的结果和原资料保留',billing||response.status>=400&&response.status<500,!billing&&(response.status===429||response.status>=500));
       if(code)error.providerCode=code;
@@ -251,7 +259,12 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
       try{requestOptions.body=JSON.stringify({...payload,stream:true,stream_options:{include_usage:true}});const response=await call(url,{...requestOptions,signal:controller.signal},kind);
         if((response.headers.get('content-type')||'').includes('text/event-stream'))return await readChatStream(response,{onThinking:async()=>{reset();if(live&&Date.now()-last>=1000){last=Date.now();await request('cloud.progress',{id:live.id,stage:'generate',message:live.label+' · 正在核查课堂逻辑与专业表述'});}},onText:async count=>{reset();if(live&&Date.now()-last>=1000){last=Date.now();await request('cloud.progress',{id:live.id,stage:'generate',message:live.label+' · 已收到 '+count+' 字符'});}}});
         const body=await response.text();if(body.length>8e6)throw new ServiceError('百炼返回结果过大');return JSON.parse(body);
-      }catch(error){if(error.partialContent){try{JSON.parse(error.partialContent);return{choices:[{finish_reason:'stop',message:{content:error.partialContent}}],streamedInterrupted:true};}catch{}}
+      }catch(error){if(error.streamError){
+          if(error.providerCode==='data_inspection_failed')throw inspectionFailure(error.providerCode,false);
+          const issue=new ServiceError('百炼流式响应中断'+(error.providerCode?'（'+error.providerCode+'）':''),false,true);
+          issue.providerCode=error.providerCode;throw issue;
+        }
+        if(error.partialContent){try{JSON.parse(error.partialContent);return{choices:[{finish_reason:'stop',message:{content:error.partialContent}}],streamedInterrupted:true};}catch{}}
         if(error instanceof ServiceError)throw error;throw new ServiceError('网络响应未完整返回，已收到的内容和原资料保留。',false,true);
       }finally{clearTimeout(idle);clearTimeout(wall);}
     }
@@ -267,9 +280,9 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
     const snap=await request('cloud.snapshot',{...params,...(params.action==='notes'?{automaticNotes:true}:{}),handsFree:!!params.automatic});
     snap.providerHost=new URL(config.endpoint).origin;
     const action=snap.action;
-    if(['proofread','notes'].includes(action)&&snap.referencePending?.length){
+    if(['audio','proofread','notes'].includes(action)&&snap.referencePending?.length){
       const names=[...new Set(snap.referencePending.map(item=>item.name))].join('、');
-      throw new Error('这些教材或课件还有未识别页面：'+names+'；请先完成图片识别，再'+(action==='proofread'?'预校对':'生成笔记'));
+      throw new Error('这些教材或课件还有未识别页面：'+names+'；请先完成图片识别，再'+({audio:'转写录音',proofread:'预校对',notes:'生成笔记'})[action]);
     }
     const pdfNew=snap.pdfPages?snap.pdfPages.length-(snap.pdfCheckpoint?.segments.length||0):0;
     const cachedSlides=new Set((snap.slideCheckpoint?.segments||[]).map(s=>s.segmentId)),newSlides=snap.slidePages?.filter(p=>!cachedSlides.has(p.id));
@@ -279,18 +292,22 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
     // Automatic source cleanup stays local to supplied material. Targeted,
     // source-backed professional web verification runs on the resulting cards.
     snap.onlineVerification=!params.automatic&&config.onlineVerification&&['proofread','organize'].includes(action)&&verification.supported(config.textModel);
-    let model=action==='notes'?config.notesModel:config.textModel,maxTokens=8192,inputTokens=0,seconds=0,messages,batches,speechVocabulary=null;
+    let model=action==='notes'?config.notesModel:config.textModel,maxTokens=8192,inputTokens=0,seconds=0,messages,batches,prefix,speechVocabulary=null;
     if(action==='audio'){
       model=config.speechModel;seconds=Math.ceil(await audioDuration(snap.path));
       if((await fs.promises.stat(snap.path)).size>256*1024*1024)throw new Error('当前临时上传支持不超过256MB的录音，请先降低录音码率或分段');
-      // Course glossaries (textbook term tables) are turned into free hotwords,
-      // ranked by the courseware this lesson actually contains. A failure here
-      // must never block transcription.
-      if(model===SPEECH_ASR)speechVocabulary=await speechHotwords(snap);
+      if(params.estimateOnly)snap.estimateOnly=true;
+      else if(model===SPEECH_ASR)speechVocabulary=await speechHotwords(snap);
     }else if(action==='organize'||action==='proofread'){
       batches=organizationBatches(snap);
       if(action==='organize'&&snap.automatic)for(const batch of batches)batch.messages[1].content='自动分点整理：只增加短标题、换行和项目符号，原句全部逐字保留，不改写、不删减，不新增事实、数值或公式。标题从原文短词归纳。保留 LaTeX 公式及上下标。'+batch.messages[1].content;
-      if(action==='proofread'){batches=proofreadingBatches(batches,snap);snap.referenceUsedIds=[...new Set(batches.flatMap(b=>b.referenceIds))];}
+      if(action==='proofread'){
+        snap.lessonTerms=await lessonTerms(snap.referenceEvidence,snap.termCourse);
+        batches=proofreadingBatches(batches,snap);
+        prefix=await require('./proofread-checkpoint.cjs').proofreadPrefix(request,snap,model,batches);
+        batches=prefix?.plan||batches;
+        snap.referenceUsedIds=[...new Set(batches.flatMap(b=>b.referenceIds))];
+      }
     }else if(action==='focus'){
       snap.focusPlan=focusPlan(snap,common,instructions.focus);
     }else if(action==='notes'){
@@ -340,7 +357,7 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
     const slideReserve=newSlides?.reduce((sum,page)=>{for(let i=0;i<page.images.length;i+=4){const n=Math.min(4,page.images.length-i)*16384+4096+Buffer.byteLength((page.native_text||page.text||'').slice(0,20000),'utf8');const r=rates(model,n);sum+=(n*r.input+maxTokens*r.output)/1e6;}return sum;},0);
     const groundedReserve=snap.notesPlan?.stageBudgets?.reduce((sum,stage)=>{if(stage.role==='local')return sum;const stageModel=stage.role==='search'?config.textModel:stage.role==='vision'?(snap.notesPlan.structuredFigures?config.figureModel:config.visionModel):['auditor','professional'].includes(stage.role)?config.auditModel:model,price=rates(stageModel,stage.input||inputTokens),budget=effectiveThinkingBudget(stageModel,stage.thinking??(['summary','vision','search'].includes(stage.role)?0:stage.role==='professional'?4096:stage.role==='auditor'?snap.notesPlan.auditThinkingBudget:thinking)),calls=Number.isInteger(stage.calls)&&stage.calls>0?stage.calls:1;return sum+calls*((stage.input||inputTokens)*price.input+(stage.output+budget)*price.output)/1e6+(stage.role==='search'?.003:0);},0);
     const mapReserve=snap.focusPlan?.mapEnabled?(snap.focusPlan.mapInputBound*rate.input+snap.focusPlan.mapOutputTokens*rate.output)/1e6:0;
-    const reserved=snap.focusPlan?snap.focusPlan.batches.reduce((sum,b)=>{const n=Buffer.byteLength(JSON.stringify(b.messages),'utf8')+512,r=rates(model,n);return sum+(n*r.input+maxTokens*r.output)/1e6;},0)+mapReserve:snap.notesPlan?.workflow?.startsWith('refine')?auditReserve+sourceReserve:snap.notesPlan?snap.notesPlan.batches.reduce((sum,b)=>{const n=Buffer.byteLength(JSON.stringify(b.messages),'utf8')+512,r=rates(model,n);return sum+(n*r.input+((snap.notesPlan.draftMaxTokens||8192)+thinking)*r.output)/1e6;},(inputTokens*rate.input+(maxTokens+thinking)*rate.output)/1e6+auditReserve+sourceReserve):snap.slidePages?slideReserve:snap.pdfPages?pdfRemaining*(inputTokens*rate.input+maxTokens*rate.output)/1e6:batches?batches.reduce((sum,batch)=>{
+    const reserved=snap.focusPlan?snap.focusPlan.batches.reduce((sum,b)=>{const n=Buffer.byteLength(JSON.stringify(b.messages),'utf8')+512,r=rates(model,n);return sum+(n*r.input+maxTokens*r.output)/1e6;},0)+mapReserve:snap.notesPlan?.workflow?.startsWith('refine')?auditReserve+sourceReserve:snap.notesPlan?snap.notesPlan.batches.reduce((sum,b)=>{const n=Buffer.byteLength(JSON.stringify(b.messages),'utf8')+512,r=rates(model,n);return sum+(n*r.input+((snap.notesPlan.draftMaxTokens||8192)+thinking)*r.output)/1e6;},(inputTokens*rate.input+(maxTokens+thinking)*rate.output)/1e6+auditReserve+sourceReserve):snap.slidePages?slideReserve:snap.pdfPages?pdfRemaining*(inputTokens*rate.input+maxTokens*rate.output)/1e6:batches?batches.slice(prefix?.count||0).reduce((sum,batch)=>{
       const input=Buffer.byteLength(JSON.stringify(batch.messages),'utf8')+512+(snap.onlineVerification?131072:0),price=rates(model,input);
       return sum+(input*price.input+maxTokens*price.output)/1e6+(snap.onlineVerification ? .003 : 0);
     },0):action==='audio'?speechReserve(model,seconds):(inputTokens*rate.input+maxTokens*rate.output)/1e6;
@@ -348,10 +365,10 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
     if(snap.notesPlan?.maxStages)snap.requestBatches=snap.notesPlan.maxStages;
     const actualReserve=groundedReserve??(snap.pdfPages?pdfUpper*(inputTokens*rate.input+maxTokens*rate.output)/1e6:reserved);
     const created=await request('cloud.quote',{snapshot:snap,reserved:actualReserve,model});
-    const quote={id:created.id,snap,config,model,maxTokens,messages,batches,seconds,reserved:actualReserve,expires:Date.now()+300000,...(speechVocabulary?{vocabulary:speechVocabulary}:{})};
+    const quote={id:created.id,snap,config,model,maxTokens,messages,batches,prefix,seconds,reserved:actualReserve,expires:Date.now()+300000,...(speechVocabulary?{vocabulary:speechVocabulary}:{})};
     quotes.set(created.id,quote);
     const current=await request('cloud.budget');
-    return {id:created.id,action,model,maxTokens,reserved:quote.reserved,seconds,batchCount:action==='review_pack'?1:snap.notesPlan?.maxStages||(snap.focusPlan?snap.focusPlan.batches.length+(snap.focusPlan.mapEnabled?1:0):undefined)||(snap.slidePages?snap.requestBatches:snap.pdfPages?pdfRemaining:batches?.length),cardCount:snap.focusPlan?.cards?.length||0,referenceCount:snap.referenceEvidence?.length||0,referenceUnavailable:snap.referenceUnavailable||[],sourceCount:(snap.slidePages||snap.pdfPages)?.length|| (batches?snap.materialSegments.filter(span=>span.text.replace(/^备注[：:]\s*$/gm,'').trim()).length:snap.evidence.length),name:(snap.slidePages||snap.pdfPages)?snap.name+'（识别 '+(snap.slidePages||snap.pdfPages).length+' 页图片与图表）':snap.name,
+    return {id:created.id,reusedBatches:prefix?.count||0,action,model,maxTokens,reserved:quote.reserved,seconds,batchCount:action==='review_pack'?1:snap.notesPlan?.maxStages||(snap.focusPlan?snap.focusPlan.batches.length+(snap.focusPlan.mapEnabled?1:0):undefined)||(snap.slidePages?snap.requestBatches:snap.pdfPages?pdfRemaining:batches?.slice(prefix?.count||0).length),cardCount:snap.focusPlan?.cards?.length||0,referenceCount:snap.referenceEvidence?.length||0,referenceUnavailable:snap.referenceUnavailable||[],sourceCount:(snap.slidePages||snap.pdfPages)?.length|| (batches?snap.materialSegments.filter(span=>span.text.replace(/^备注[：:]\s*$/gm,'').trim()).length:snap.evidence.length),name:(snap.slidePages||snap.pdfPages)?snap.name+'（识别 '+(snap.slidePages||snap.pdfPages).length+' 页图片与图表）':snap.name,
       budget:current,canStart:true,
       warning:(action==='audio'?'录音将上传至百炼临时空间，官方有效期为48小时，到期自动清理；软件不能提前删除这份云端临时文件。':'本次选中的资料将发送到北京地域的百炼模型处理。')+(snap.pdfPages?'本次逐页识别PDF文字和图表，采用后替换这些页的可编辑文字；原PDF、页码和旧任务记录保留。':'')+(action==='organize'?'整理以当前已保存文字为依据，保留页码与时间片段。采用后将替换右侧可编辑文字，并重新等待校对；左侧原文保留。空白页仍需补充，不会自动确认。':'')+(action==='proofread'?'结合本课其他资料提出修改建议；自动流程会应用常规修改，专业疑点由你确认。':'')+(action==='focus'?'为把重点对应到现有笔记，本次会把卡片文字发送到模型；采用后只添加蓝色高亮，不新建卡片。':'')+(action==='review_pack'?'复习包只使用已采用笔记中的课堂证据；课程级只汇总已生成的课次包。':'')+(snap.pendingCount?`另有 ${snap.pendingCount} 段或份资料尚未确认，本次不会参与生成。`:'')};
   }
@@ -404,7 +421,7 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
   }
   // Per-segment cleanup of a classroom transcript. Each answer keeps the
   // segment's own ID, so rewritten text still maps to its recording interval.
-  async function normalizeTranscript({items,glossary=[],style='normalize',model=null,preview=false}={}) {
+  async function normalizeTranscript({items,glossary=[],style='normalize',model=null,preview=false,onBatch=null}={}) {
     const config=await readConfig(),key=await readKey();
     if(!key)throw new Error('请先在设置中保存百炼 API 密钥');
     const cleanup=require('./transcript-normalize.cjs');
@@ -440,7 +457,7 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
         :{items:batch.items.map(item=>({id:item.id,text:item.text,kept:true})),changed:0,kept:batch.items.length,rejected:0,failed:1};
       for(const key of ['changed','kept','rejected','failed'])report[key]+=applied[key]||0;
       out.push(...applied.items);
-      await request('cloud.progress',{id:'normalize',stage:'normalize',message:`已整理 ${index+1} / ${plan.length} 组转写`}).catch(()=>{});
+      if(!preview&&typeof onBatch==='function')await onBatch(index+1,plan.length);
     }
     return {model:actualModel,style:cleanup.styleOf(style),batches:plan.length,items:out,report,usage,cost:usageCost(actualModel,usage),glossaryUsed:(Array.isArray(glossary)?glossary:[]).length};
   }
@@ -564,16 +581,20 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
   }
   // Hotwords are free and only bias recognition; the courseware decides which
   // glossary terms are worth sending for this lesson.
+  async function lessonTerms(refs=[],courseName) {
+    const pages=refs.filter(r=>r.useTerms!==false&&r.role!=='lecture'&&r.role!=='ignore');
+    if(!pages.length)return [];
+    let tables=[];
+    try{tables=await glossaryTerms(courseName);}catch{/* Local tables are optional. */}
+    return buildLessonTerms(pages,tables);
+  }
   async function speechHotwords(snap) {
-    try{
-      const tables=await glossaryTerms();
-      let courseText='';
-      try{
-        const lesson=await request('lesson.get',{lessonId:snap.target});
-        courseText=(lesson.materials||[]).filter(material=>['pdf','slides'].includes(material.kind)).map(material=>(material.segments||[]).map(segment=>segment.text||'').join('\n')).join('\n');
-      }catch{}
-      return require('./asr-vocabulary.cjs').build(tables,{courseText}).vocabulary;
-    }catch{return null;}
+    const refs=snap.termReferences||[];
+    snap.lessonTerms=await lessonTerms(refs,snap.termCourse);
+    const used=new Set(snap.lessonTerms.flatMap(t=>t.sourceIds));
+    snap.termSources=refs.filter(r=>used.has(r.id)).map(({id,materialId,location,version})=>({id,materialId,location,version}));
+    delete snap.termReferences;
+    return Object.fromEntries(snap.lessonTerms.map(t=>[t.text,t.weight]));
   }
   // study_notes_v1: atomic notes, coverage audit, recall cues and a review
   // pack. It reuses the same booking, receipts, cache and adoption path as the
@@ -610,7 +631,12 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
         const lecture=(quote.snap.evidence||[]).filter(source=>source&&source.role==='lecture'&&typeof source.text==='string'&&source.text.trim());
         if(lecture.length){
           if(!preview)await request('cloud.progress',{id:quote.id,stage:'generate',message:'正在整理讲稿：去除语气词、结巴和重复',completedBatches:0}).catch(()=>{});
-          const normalized=await normalizeTranscript({items:lecture.map(source=>({id:source.id,text:source.text})),glossary,style:'normalize',model:quote.model,preview});
+          const normalized=await normalizeTranscript({
+            items:lecture.map(source=>({id:source.id,text:source.text})),glossary,style:'normalize',model:quote.model,preview,
+            onBatch:(completed,total)=>request('cloud.progress',{
+              id:quote.id,stage:'generate',message:`正在整理讲稿 ${completed} / ${total}`,completedBatches:0,
+            }).catch(()=>{}),
+          });
           const byId=new Map((normalized.items||[]).map(item=>[item.id,item.text]));
           for(const source of lecture){
             const text=byId.get(source.id);
@@ -667,15 +693,30 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
       if(quote.snap.slidePages){try{await runSlideVision({quote,request,json,key,usageCost,common});}catch(e){if(e instanceof ServiceError)throw e;throw new ServiceError('课件图片识别未完成：'+e.message);}return;}
       if(quote.batches){
         quote.batched=true;quote.recordedCost=0;quote.usage={prompt_tokens:0,completion_tokens:0,batchesCompleted:0,unreportedBatches:0};
-        const organized=new Map(),proofread=quote.snap.action==='proofread',webSources=new Map(),proofWarnings=new Set();let completed=0;
-        for(const batch of quote.batches){
+        const {prefix}=quote,proofread=quote.snap.action==='proofread';
+        const organized=new Map(prefix?.edits),webSources=new Map(prefix?.sources),proofWarnings=new Set(prefix?.warnings);
+        let completed=prefix?.count||0;
+        if(prefix)Object.assign(quote.usage,{reusedBatches:completed,batchesCompleted:completed});
+        for(const batch of quote.batches.slice(completed)){
           if(quote.cancelled())throw new ServiceError('预校对已取消',false);
           await request('cloud.check',{id:quote.id}).catch(error=>{throw new ServiceError(error.message,true);});
           await request('cloud.progress',{id:quote.id,stage:'generate',message:`正在处理第 ${completed+1} / ${quote.batches.length} 批`,batchNumber:completed+1,totalBatches:quote.batches.length,completedBatches:completed});
           quote.submitted=true;quote.batchPending=true;
           let response;
           try{if(quote.snap.onlineVerification){await request('cloud.progress',{id:quote.id,stage:'generate',message:`正在校对并按需联网核验（${completed+1}/${quote.batches.length} 批）`});const messages=batch.messages.map(message=>({...message,content:String(message.content)}));messages[0].content+='\n'+verification.policy;response=await verification.verifiedChat({quote,messages,json,key});}else response=await json(quote.config.endpoint+'/chat/completions',{progress:{id:quote.id,label:`校对文字 ${completed+1} / ${quote.batches.length}`},method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({model:quote.model,messages:batch.messages,response_format:{type:'json_object'},enable_thinking:false,temperature:.2,max_tokens:quote.maxTokens})});}
-          catch(error){if(!proofread||!quote.snap.handsFree||!error.transient)throw error;response={choices:[{message:{content:JSON.stringify({parts:batch.parts.map(input=>({partId:input.partId,edits:[{before:Array.from(input.text).slice(0,100).join(''),after:Array.from(input.text).slice(0,100).join(''),occurrence:1,kind:'待确认',confidence:'需确认',sourceIds:[],reason:'本批请求未完整返回，原文保留；后续笔记继续结合参考资料整理。'}]}))})}}]};quote.usage.skippedBatches=(quote.usage.skippedBatches||0)+1;}
+          catch(error){
+            if(proofread){
+              const http=error.httpStatus;
+              Object.assign(quote.usage,{failedBatch:completed+1,totalBatches:quote.batches.length,httpStatus:http});
+              const cause=error instanceof ServiceError?error.message:'校对请求失败';
+              const detail=(completed?'部分完成，已保留 '+completed+' / '+quote.batches.length+' 批；':'')+
+                '第 '+(completed+1)+' 批'+(http?' HTTP '+http:'')+'：'+cause;
+              const failure=new ServiceError(detail,error.rejected,error.transient);
+              failure.providerCode=error.providerCode;
+              throw failure;
+            }
+            throw error;
+          }
           quote.batchPending=false;
           const tokensCost=usageCost(quote.model,response.usage),cost=tokensCost===null?null:tokensCost+(response.searchFee||0);
           for(const source of response.verificationSources||[])webSources.set(source.url,source);
@@ -703,7 +744,7 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
           }
           completed++;
           const partial=new Map();for(const group of quote.batches)for(const input of group.parts){if(!partial.has(input.segmentId))partial.set(input.segmentId,{segmentId:input.segmentId,page:input.page,edits:[]});if(organized.has(input.partId))partial.get(input.segmentId).edits.push(...organized.get(input.partId));}
-          if(proofread)await request('cloud.checkpoint',{id:quote.id,data:{segments:[...partial.values()],usage:{...quote.usage},knownCost:quote.knownCost,costUpperBound:Math.min(quote.reserved,quote.knownCost+(quote.usage.unreportedBatches+1)*quote.reserved/quote.batches.length),completedBatches:completed,totalBatches:quote.batches.length}});
+          if(proofread)await request('cloud.checkpoint',{id:quote.id,data:{fingerprint:quote.snap.proofreadFingerprint,recovery:prefix?.recovery,verificationSources:[...webSources],normalizationWarnings:[...proofWarnings],segments:[...partial.values()],usage:{...quote.usage},knownCost:quote.knownCost,costUpperBound:quote.reserved,completedBatches:completed,totalBatches:quote.batches.length}});
           await request('cloud.progress',{id:quote.id,stage:'validate',message:`已完成 ${completed} / ${quote.batches.length} 批结果核验`,completedBatches:completed});
         }
         const segments=new Map();
@@ -712,6 +753,7 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
           const span=segments.get(part.segmentId);
           if(proofread)span.edits.push(...organized.get(part.partId));else span.text+=(span.text?'\n\n':'')+organized.get(part.partId);
         }
+        if(proofread)reviewTerminology(quote.snap,segments);
         await request('cloud.progress',{id:quote.id,stage:'save',message:'正在保存完整草稿',completedBatches:completed});
         await request('cloud.finish',{id:quote.id,result:{segments:[...segments.values()],verificationSources:[...webSources.values()],onlineVerification:!!quote.snap.onlineVerification,...(proofWarnings.size?{normalizationWarnings:[...proofWarnings]}:{})},usage:quote.usage,cost:quote.recordedCost});
         return;
@@ -742,7 +784,7 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
     }catch(error){
       const cost=quote.batched?(quote.batchPending&&!error.rejected?null:quote.recordedCost):quote.usage?usageCost(quote.model,quote.usage):error.rejected||!quote.submitted?0:null;
       const detail=String(error?.message||'').replace(/^Error:\s*/,'').slice(0,180);
-      await request('cloud.finish',{id:quote.id,cost,status:cost===null?'unknown':'failed',...(quote.snap.pdfPages?{costUpperBound:quote.pdfCostHold}:{}),error:error instanceof ServiceError?error.message:'处理结果未完成保存：'+(detail||'未知错误'),usage:{...(quote.usage||{}),transientFailure:error instanceof ServiceError&&error.transient===true,...(error.providerCode?{providerCode:error.providerCode}:{})}}).catch(()=>{});
+      await request('cloud.finish',{id:quote.id,cost,status:quote.snap.action==='proofread'&&quote.usage?.batchesCompleted&&quote.usage.failedBatch?'paused':cost===null?'unknown':'failed',...(quote.snap.pdfPages?{costUpperBound:quote.pdfCostHold}:{}),error:error instanceof ServiceError?error.message:'处理结果未完成保存：'+(detail||'未知错误'),usage:{...(quote.usage||{}),transientFailure:error instanceof ServiceError&&error.transient===true,...(error.providerCode?{providerCode:error.providerCode}:{})}}).catch(()=>{});
       if(quote.snap.directNotes)await request('pipeline.notes_step',{lessonId:quote.snap.target,state:'failed',jobId:quote.id,fingerprint:quote.snap.notesFingerprint,error:error.message||'笔记生成未完成，原资料保留'}).catch(()=>{});
     }finally{active.delete(quote.id);quotes.delete(quote.id);}
   }
@@ -754,6 +796,7 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
   async function start(id){
     const quote=quotes.get(id);
     if(!quote||Date.now()>quote.expires)throw new Error('费用预览已过期，请重新预览');
+    if(quote.snap.estimateOnly)throw new Error('请先完成参考资料识别，再重新预览转写费用');
     if(JSON.stringify(await readConfig())!==JSON.stringify(quote.config))throw new Error('服务配置已变化，请重新预览费用');
     await request('cloud.claim',{id});
     void execute(quote);
@@ -813,7 +856,7 @@ function createCloud({request,readKey,nativeImage,fetchImpl=fetch,sleep=ms=>new 
         continue;
       }
       else if(snap.notesPlan){batches=snap.notesPlan.batches;maxTokens=(snap.notesPlan.draftMaxTokens||8192)+(snap.notesPlan.thinkingBudget||0);if(entry.progress.batchNumber>batches.length)continue;}
-      else if(snap.action==='proofread'){batches=proofreadingBatches(organizationBatches(snap),snap);maxTokens=8192;}else continue;
+      else if(snap.action==='proofread'){if(snap.proofreadResume)continue;batches=proofreadingBatches(organizationBatches(snap),snap);maxTokens=8192;}else continue;
       const started=Math.min(batches.length,entry.progress.batchNumber);let ceiling=0;for(const batch of batches.slice(0,started)){const n=Buffer.byteLength(JSON.stringify(batch.messages),'utf8')+512,r=rates(item.model,n);ceiling+=(n*r.input+maxTokens*r.output)/1e6;}
       if(ceiling<item.reserved)await request('cloud.reduce_hold',{id:item.id,ceiling});
     }

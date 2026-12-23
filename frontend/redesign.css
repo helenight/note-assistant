@@ -42,7 +42,7 @@ button, input, select, textarea { font-family: var(--sans); }
   background: var(--paper); border-bottom: 1px solid var(--line);
   box-shadow: none; gap: 18px;
 }
-.brand-icon { width: 32px; height: 32px; border-radius: 8px; background: var(--accent); color: #F5FAF7; box-shadow: none; }
+.brand-icon { width: 32px; height: 32px; flex: none; box-shadow: none; }
 .brand { font-size: 19px; font-weight: 600; letter-spacing: .01em; }
 .build-badge { font-size: 11px; color: var(--muted); }
 .save-status { color: var(--green); font-size: 11px; }

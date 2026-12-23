@@ -7,13 +7,13 @@ import {FormattedText} from './MathUI';
 // see what they would accept instead of a bare "[待核验，原文保留]".
 export function suggestedText(edit:ProofEdit){
   if(edit.suggestedAfter)return edit.suggestedAfter;
-  if(edit.after&&edit.after!==edit.before)return edit.after;
+  if(edit.after!==edit.before)return edit.after;
   const found=String(edit.reason||'').match(/(?:疑为|应为|改为|建议(?:改为|核对为))\s*[“"]([^”"]{1,40})[”"]/);
   return found?.[1];
 }
 export function ProofDiff({edit}:{edit:ProofEdit}){
   const proposal=suggestedText(edit);
-  const hasProposal=!!proposal&&proposal!==edit.before;
+  const hasProposal=proposal!==undefined&&proposal!==edit.before;
   const label=edit.state==='accepted'?'已采用':edit.state==='flagged'||edit.kind==='待确认'?'AI 建议 · 待核验':'AI 建议';
   return <span className={'proofread-diff'+(edit.state==='accepted'?' proofread-applied':'')}>
     {hasProposal?<><del title="AI 认为原表述可能有误">{edit.before}</del><ins><FormattedText text={proposal||'［建议删除］'}/></ins><span className="proofread-label">{label}</span></>:<><span>{edit.before}</span><span className="proofread-uncertain">［待核验，原文保留］</span></>}
@@ -49,7 +49,7 @@ export function useProofread({material,data,revision=0,onSaved,onError}:{materia
   async function refresh(){if(!material)return;setReview(await window.noteAssistant.request<ProofReview|null>('proofread.list',{materialId:material.id}));}
   return {review,working,decide,refresh};
 }
-export function ProofSuggestions({span,disabled,onDecide,onAcceptReview}:{span:ProofSpan|undefined;disabled:boolean;onDecide:(choices:{editId:string;decision:string}[])=>Promise<void>;onAcceptReview:(edit:ProofEdit,segmentId:string)=>Promise<void>}){
+export function ProofSuggestions({span,disabled,onDecide,onAcceptReview}:{span:ProofSpan|undefined;disabled:boolean;onDecide:(choices:{editId:string;decision:string}[])=>Promise<void>;onAcceptReview:(edit:ProofEdit,span:ProofSpan,finish:boolean)=>Promise<void>}){
   if(!span)return null;
   const pending=span.edits.filter(e=>e.state==='pending');
   const history=span.edits.filter(e=>e.state!=='ignored');
@@ -59,17 +59,18 @@ export function ProofSuggestions({span,disabled,onDecide,onAcceptReview}:{span:P
   // not present them as work.
   const textStale=span.textStale??span.stale;
   const fresh=textStale?[]:pending;
+  const finish=pending.length===1&&!span.edits.some(e=>e.state==='flagged');
   if(!fresh.length)return <>
     {textStale&&pending.length?<p className="muted">这段文字在 AI 校对后改过，旧建议已失效。</p>:null}
     {history.length?<details open={history.some(e=>e.state==='flagged')||undefined} className="proofread-history"><summary>本段 AI 校对标注（{history.length} 处）</summary><p className="muted">已采用的修改已写入可编辑文字；待核验的建议仅供参考，原文保留。{span.stale&&'当前文字或参考资料已有变化，以下是上次校对记录。'}</p>{history.map(edit=><div key={edit.id} className="proofread-item"><ProofDiff edit={edit}/><p>{edit.reason}</p></div>)}<p className="muted">需要重新检查时，点上方“重新预校对”。</p></details>:null}
   </>;
   return <section className="proofread-suggestions" aria-label={span.page+' AI 校对建议'}>
-    <h3>AI 修改建议</h3><div className="proofread-inline preserve-text"><ProofSourceText text={span.baseText} span={span}/></div>{fresh.map(edit=>{const proposal=suggestedText(edit);return <div key={edit.id} className="proofread-item"><ProofDiff edit={edit}/><p>{edit.kind} · {edit.confidence} · {edit.reason}</p><div className="review-buttons"><button className="small primary" disabled={disabled} onClick={()=>void onAcceptReview(edit,span.segmentId)}>{proposal&&proposal!==edit.before?'采用建议并完成':'校对完成（原文保留）'}</button>{edit.kind==='待确认'&&<button className="small" disabled={disabled} onClick={()=>void onDecide([{editId:edit.id!,decision:'flag'}])}>标记待确认</button>}<button className="small" disabled={disabled} onClick={()=>void onDecide([{editId:edit.id!,decision:'ignore'}])}>忽略</button></div></div>;})}
+    <h3>AI 修改建议</h3><div className="proofread-inline preserve-text"><ProofSourceText text={span.baseText} span={span}/></div>{fresh.map(edit=>{const proposal=suggestedText(edit);return <div key={edit.id} className="proofread-item"><ProofDiff edit={edit}/><p>{edit.kind} · {edit.confidence} · {edit.reason}</p><div className="review-buttons">{(finish||proposal!==undefined&&proposal!==edit.before)&&<button className="small primary" disabled={disabled} onClick={()=>void onAcceptReview(edit,span,finish)}>{!finish?'仅采用此条':proposal!==undefined&&proposal!==edit.before?'采用建议并完成':'校对完成（原文保留）'}</button>}{edit.kind==='待确认'&&<button className="small" disabled={disabled} onClick={()=>void onDecide([{editId:edit.id!,decision:'flag'}])}>标记待确认</button>}<button className="small" disabled={disabled} onClick={()=>void onDecide([{editId:edit.id!,decision:'ignore'}])}>忽略</button></div></div>;})}
   </section>;
 }
 export function ProofBatch({review,disabled,onDecide}:{review:ProofReview|null;disabled:boolean;onDecide:(choices:{editId:string;decision:string}[])=>Promise<void>}){
   if(!review)return null;
   const pending=review.segments.filter(s=>!s.stale).flatMap(s=>s.edits).filter(e=>e.state==='pending'),certain=pending.filter(e=>e.confidence==='较确定'&&e.kind!=='待确认');
   if(!pending.length)return null;
-  return <div className="proofread-batch"><span>还有 {pending.length} 条建议待处理 · 接受后仍需人工确认</span><button disabled={disabled||!certain.length} onClick={()=>void onDecide(certain.map(e=>({editId:e.id!,decision:'accept'})))}>接受较确定建议（{certain.length}）</button><button disabled={disabled} onClick={()=>void onDecide(pending.map(e=>({editId:e.id!,decision:'ignore'})))}>忽略全部未处理建议</button></div>;
+  return <div className="proofread-batch"><span>还有 {pending.length} 条建议待处理 · 批量处理后仍需人工确认</span><button disabled={disabled||!certain.length} onClick={()=>void onDecide(certain.map(e=>({editId:e.id!,decision:'accept'})))}>接受较确定建议（{certain.length}）</button><button disabled={disabled} onClick={()=>void onDecide(pending.map(e=>({editId:e.id!,decision:'ignore'})))}>忽略全部未处理建议</button></div>;
 }

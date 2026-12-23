@@ -35,6 +35,9 @@ function harness(action,fetchImpl,filename=audio,extra={}){
     if(method==='settings.get')return extra.providerConfig||{onlineVerification:false};
     if(method==='cloud.snapshot'){if(action==='notes')snapshot.automaticNotes=p.automaticNotes;return snapshot;}
     if(method==='cloud.budget')return {used:0,limit:50,remaining:50,uncertain:0};
+    if(method==='cloud.list')return [...jobs.values()].reverse().map(j=>({...j,materialId:j.snapshot.materialId}));
+    if(method==='cloud.internal'){const j=jobs.get(p.id);return {...j,snapshot:JSON.stringify(j.snapshot),usage:JSON.stringify(j.usage)};}
+    if(method==='cloud.partial')return jobs.get(p.id).partial;
     if(method==='cloud.quote'){const item={id:'job-'+(++id),...p,status:'quoted'};jobs.set(item.id,item);return item;}
     const item=jobs.get(p.id);
     if(method==='cloud.claim'){assert.equal(item.status,'quoted');item.status='running';return item;}
@@ -46,7 +49,7 @@ function harness(action,fetchImpl,filename=audio,extra={}){
     throw new Error('Unexpected worker request');
   }
   const nativeImage={createFromPath:()=>({isEmpty:()=>false,getSize:()=>({width:640,height:480}),toJPEG:()=>Buffer.from('image-fixture')})};
-  const cloud=createCloud({request,readKey:async()=>'fake-key-never-sent-to-a-real-service',nativeImage,fetchImpl,sleep:async()=>{},...(extra.glossaryTerms?{glossaryTerms:extra.glossaryTerms}:{})});
+  const cloud=createCloud({request,readKey:async()=>'fake-key-never-sent-to-a-real-service',nativeImage,fetchImpl,sleep:async()=>{},...(extra.glossaryTerms?{glossaryTerms:extra.glossaryTerms}:{}),...(extra.cacheDirectory?{cacheDirectory:extra.cacheDirectory}:{})});
   return {cloud,records,jobs};
 }
 async function waitJob(h,id){for(let i=0;i<100;i++){const item=h.jobs.get(id);if(item.status!=='running')return item;await new Promise(resolve=>setTimeout(resolve,5));}throw new Error('Contract task did not finish');}
@@ -86,6 +89,56 @@ test('proofreading batches retain segment IDs and exact anchors, report complete
   const progress=h.records.filter(x=>x.method==='cloud.progress').map(x=>x.params);assert(progress.some(p=>p.stage==='generate'&&p.completedBatches===0));assert(progress.some(p=>p.completedBatches===calls&&p.stage==='save'));assert.equal(job.usage.batchesCompleted,calls);
 });
 
+test('proofread interruption keeps just the verified prefix, reports HTTP cause and resumes only missing batches',async()=>{
+ const sent=[];
+ const h=harness('proofread',async(_url,options)=>{
+   const parts=JSON.parse(JSON.parse(options.body).messages[1].content.split('\n').at(-1));
+   sent.push(parts[0].segmentId);
+   if(sent.length===2||sent.length===3)return Response.json({error:{code:'Throttling',message:'PRIVATE'}},{status:429});
+   return response({usage:{prompt_tokens:100,completion_tokens:50},choices:[{finish_reason:'stop',message:{content:JSON.stringify({parts:parts.map(p=>({partId:p.partId,edits:[{before:'错',after:'正',occurrence:1,kind:'文字',confidence:'较确定',reason:'校对',sourceIds:[]}]}))})}}]});
+ },audio,{handsFree:true,materialSegments:['a','b','c'].map(id=>({id,page:id,version:1,text:'错'+'文'.repeat(3000)}))});
+ const go=async()=>{const q=await h.cloud.prepare({action:'proofread',automatic:true});await h.cloud.start(q.id);return waitJob(h,q.id);};
+ const first=await go();
+ assert.deepEqual(sent,['a','b']);assert.equal(first.status,'paused');
+ assert.match(first.error,/429/);assert.doesNotMatch(first.error,/PRIVATE/);
+ assert.equal(first.usage.batchesCompleted,1);assert.equal(first.usage.failedBatch,2);
+ assert.equal(first.partial.completedBatches,1);
+ const again=await go();
+ assert.equal(again.status,'paused');
+ const next=await go();
+ assert.equal(next.status,'completed');assert.deepEqual(sent,['a','b','b','b','c']);
+ assert.equal(next.usage.reusedBatches,1);assert.equal(next.cost,.0012);
+ assert.deepEqual(next.result.segments.map(s=>[s.segmentId,s.edits.length]),[['a',1],['b',1],['c',1]]);
+});
+test('dense proofread recovery splits only unprocessed parts and preserves checkpoints across another stream break',async()=>{
+ const materialSegments=['prefix',...Array.from({length:100},(_,i)=>'s'+i)].map(id=>({id,page:id,version:1,text:'文'.repeat(id==='prefix'?3500:40)}));
+ const sent=[];let round=0;
+ const h=harness('proofread',async(_url,options)=>{
+   const parts=JSON.parse(JSON.parse(options.body).messages[1].content.split('\n').at(-1));
+   sent.push(parts.map(p=>p.segmentId));
+   if(parts.length>36||(round===2&&sent.length===4))return new Response('data: '+JSON.stringify({choices:[{delta:{content:'{"parts":['}}]})+'\n\n',{headers:{'Content-Type':'text/event-stream'}});
+   return response({usage:{prompt_tokens:100,completion_tokens:50},choices:[{finish_reason:'stop',message:{content:JSON.stringify({parts:parts.map(p=>({partId:p.partId,edits:[]}))})}}]});
+ },audio,{handsFree:true,materialSegments});
+ const go=async()=>{round++;const q=await h.cloud.prepare({action:'proofread',automatic:true});await h.cloud.start(q.id);return waitJob(h,q.id);};
+ const first=await go();assert.equal(first.status,'paused');assert.match(first.error,/响应未完整/);
+ const retry=await go();assert.equal(retry.status,'paused');assert.equal(retry.usage.batchesCompleted,2);
+ const end=await go();assert.equal(end.status,'completed');assert.equal(end.usage.reusedBatches,2);
+ assert.deepEqual([sent[0],sent[2],...sent.slice(4)].flat(),materialSegments.map(p=>p.id));
+ assert.equal(end.result.segments.length,materialSegments.length);
+});
+
+test('inspection rejection is not transient and does not echo service content or assume zero cost',async()=>{
+ const h=harness('proofread',async()=>new Response('data: '+JSON.stringify({error:{code:'data_inspection_failed',message:'PRIVATE'}})+'\n\n',{headers:{'Content-Type':'text/event-stream'}}),audio,{handsFree:true,materialSegments:[{id:'s',page:'1',text:'课堂'}]});
+ const q=await h.cloud.prepare({action:'proofread',automatic:true});await h.cloud.start(q.id);const j=await waitJob(h,q.id);
+ assert.equal(j.usage.transientFailure,false);assert.equal(j.usage.providerCode,'data_inspection_failed');
+ assert.match(j.error,/内容检查/);assert.doesNotMatch(j.error,/PRIVATE/);assert.equal(j.cost,null);assert(!j.result);
+});
+test('automatic proofreading never manufactures a successful batch on transport failure',async()=>{
+ const h=harness('proofread',async()=>{throw Error('PRIVATE');},audio,{handsFree:true,materialSegments:[{id:'s',page:'1',text:'课堂'}]});
+ const q=await h.cloud.prepare({action:'proofread',automatic:true});await h.cloud.start(q.id);const j=await waitJob(h,q.id);
+ assert.equal(j.status,'unknown');assert.equal(j.cost,null);assert.equal(j.usage.batchesCompleted,0);
+ assert.match(j.error,/网络/);assert.doesNotMatch(j.error,/PRIVATE/);assert(!j.result);
+});
 test('automatic proofreading uses streaming-compatible text requests and reserves web search for targeted note verification',async()=>{
  const h=harness('proofread',async(url,options)=>{assert.match(url,/compatible-mode\/v1\/chat\/completions$/);const parts=JSON.parse(JSON.parse(options.body).messages[1].content.split('\n待校对片段：\n')[1]);return response({usage:{prompt_tokens:100,completion_tokens:50},choices:[{finish_reason:'stop',message:{content:JSON.stringify({parts:parts.map(p=>({partId:p.partId,edits:[]}))})}}]});},audio,{providerConfig:{onlineVerification:true},handsFree:true,materialSegments:[{id:'span',page:'全文',text:'课堂文字'}]});
  const base=h.cloud;const q=await base.prepare({action:'proofread',automatic:true,config:{onlineVerification:true}});await base.start(q.id);const item=await waitJob(h,q.id);assert.equal(item.status,'completed');assert.equal(item.snapshot.onlineVerification,false);
@@ -166,6 +219,39 @@ test('M4A upload, asynchronous submission, polling and timestamp result parsing 
   const quote=await h.cloud.prepare({action:'audio'});assert.equal(quote.seconds,90);await h.cloud.start(quote.id);const item=await waitJob(h,quote.id);
   assert.equal(item.status,'completed');assert.equal(submitCount,1);assert.equal(item.result.segments.length,2);assert.equal(item.result.segments[1].page,'01:02–01:04');assert.equal(item.cost,3.5);assert(calls.some(x=>x.startsWith('https://result.')));assert.equal(calls.filter(x=>x.includes(workspaceHost)).length,3);
 });
+const terminologyPages=[
+ {id:'page15',materialId:'slides',kind:'slides',role:'reference',location:'第15页',text:'成核反应：形成具有2-3个亚基的低聚物 (种核)；微丝的组装。肌动蛋白（actin）'},
+ {id:'page16',materialId:'slides',kind:'slides',role:'reference',location:'第16页',text:'体外组装：低聚物（种核）与微丝。肌动蛋白（actin）'}
+];
+test('transcription waits for selected references, without starting a paid task',async()=>{
+ const h=harness('audio',async()=>assert.fail(),audio,{referencePending:[{name:'本课课件'}]});
+ await assert.rejects(h.cloud.prepare({action:'audio'}),/本课课件.*转写/);
+ assert.equal(h.jobs.size,0);
+});
+test('proofreading retrieves phonetic evidence and checks repeated terms across batches without changing ordinary words',async()=>{
+ const prompts=[];
+ const h=harness('proofread',async(_url,options)=>{
+   const content=JSON.parse(options.body).messages[1].content;
+   prompts.push(content);
+   const parts=JSON.parse(content.split('\n').at(-1));
+   const edits=[{before:'Acting',after:'actin',occurrence:1,kind:'术语',confidence:'较确定',sourceIds:['page15'],reason:'讲义'}];
+   return response({usage:{prompt_tokens:10,completion_tokens:10},choices:[{message:{content:JSON.stringify({parts:parts.map(p=>({partId:p.partId,edits:p.segmentId==='a'?edits:[]}))})}}]});
+ },audio,{referenceEvidence:[...Array.from({length:12},(_,i)=>({id:'d'+i,text:'背景'.repeat(150)})),...terminologyPages],
+   materialSegments:[{id:'a',page:'1',text:'肌动蛋白 Acting。'+'背景'.repeat(1600)},
+    {id:'b',page:'2',text:'😀微丝组装时加入一个总和，Acting 与 Acting 结合。'+'背景'.repeat(800)},
+    {id:'c',page:'3',text:'分数的总和。contracting unit。'}]});
+ const quote=await h.cloud.prepare({action:'proofread'});await h.cloud.start(quote.id);
+ const job=await waitJob(h,quote.id);
+ assert.equal(job.status,'completed',job.error);assert.equal(prompts.length,2);
+ assert.match(prompts[1],/种核/);assert.match(prompts[1],/page1[56]/);
+ const [,b,c]=job.result.segments;
+ assert.deepEqual(b.edits.map(e=>[e.before,e.after]),[['总和','种核'],['Acting','actin'],['Acting','actin']]);
+ for(const e of b.edits){
+   assert.equal(e.confidence,'需确认');assert.ok(e.sourceIds.length);
+   assert.equal(Array.from(job.snapshot.materialSegments[1].text).slice(e.start,e.end).join(''),e.before);
+ }
+ assert.deepEqual(c.edits,[]);
+});
 test('Qwen-Audio-3.1 transcription sends free hotwords and reads the results array',async()=>{
   let submitted=null;
   const h=harness('audio',async(url,options={})=>{
@@ -175,7 +261,7 @@ test('Qwen-Audio-3.1 transcription sends free hotwords and reads the results arr
     if(url.endsWith('/tasks/new-task'))return response({output:{task_status:'SUCCEEDED',results:[{subtask_status:'SUCCEEDED',transcription_url:'https://result.oss-cn-beijing.aliyuncs.com/new.json'}]},usage:{duration:90}});
     if(url.includes('result.oss-'))return response({transcripts:[{channel_id:0,text:'横管',sentences:[{begin_time:0,end_time:1500,text:'横管与肌质网'}]}]});
     throw new Error('Unexpected URL '+url);
-  },audio,{glossaryTerms:async()=>[{terms:[{zh:'横管',term:'transverse tubule'},{zh:'肌质网',term:'sarcoplasmic reticulum, SR'}]}]});
+  },audio,{termReferences:terminologyPages,glossaryTerms:async()=>[{terms:[{zh:'横管',term:'transverse tubule'},{zh:'肌质网',term:'sarcoplasmic reticulum, SR'}]}]});
   const quote=await h.cloud.prepare({action:'audio'});
   assert.equal(quote.model,'qwen-audio-3.1-asr-flash-filetrans');
   assert.equal(quote.seconds,90);
@@ -184,7 +270,12 @@ test('Qwen-Audio-3.1 transcription sends free hotwords and reads the results arr
   assert.equal(submitted.input.file_urls.length,1);
   assert.match(submitted.input.file_urls[0],/^oss:\/\//);
   assert.deepEqual(submitted.parameters.language_hints,['zh','en']);
-  assert.equal(submitted.parameters.vocabulary['横管'],4);
+  assert.ok(submitted.parameters.vocabulary['种核']>=2);
+  assert.ok(submitted.parameters.vocabulary.actin>=2);
+  assert.equal(submitted.parameters.vocabulary['横管'],undefined);
+  assert.deepEqual(submitted.parameters.vocabulary,Object.fromEntries(item.snapshot.lessonTerms.map(t=>[t.text,t.weight])));
+  assert.ok(item.snapshot.lessonTerms.find(t=>t.text==='种核').sourceIds.includes('page15'));
+  assert.equal(item.snapshot.termReferences,undefined);
   assert.equal(item.status,'completed');
   assert.equal(item.result.segments[0].text,'横管与肌质网');
   // The task reports only audio duration, so the token cost stays unreported.
@@ -382,6 +473,53 @@ test('the study plan reserves writer calls and every stage the route can run',()
  assert.equal(plan.stageBudgets.find(stage=>stage.role==='outline').input,20000);
  assert.ok(plan.maxStages>=plan.stageBudgets.reduce((sum,stage)=>sum+(stage.calls||1),0),'进度上限必须覆盖全部调用');
  assert.equal(plan.auditEnabled,false);
+});
+test('multi-batch transcript normalization reports only real generate progress, including cache hits, and stays silent in preview',async()=>{
+ const dir=fs.mkdtempSync(path.join(directory,'cleanup-progress-'));
+ const lectureFixture=()=>studyLecture.map(source=>({...source,text:source.text+'课堂补充说明：这一段用于模拟较长的课堂讲稿，整理时需要分成多个批次逐批送入模型，并且保留每一条资料的原始标识与顺序。'.repeat(3)}));
+ const normalizeCalls=[];
+ const fetchImpl=async(url,options={})=>{
+  assert.match(url,/chat\/completions$/);
+  const body=JSON.parse(options.body),user=studyUser(body.messages);
+  if(String(body.messages[0]?.content||'').includes('把课堂录音转写整理成可读的书面中文')){
+   const items=JSON.parse(user);normalizeCalls.push(items.map(item=>item.id));
+   return response({usage:{prompt_tokens:100,completion_tokens:50},choices:[{finish_reason:'stop',message:{content:JSON.stringify({items:items.map(item=>({id:item.id,text:item.text+'。'}))})}}]});
+  }
+  let content={};
+  if(user.includes('{"lesson"'))content={throughLine:'蛋白靠信号序列被分选',bigQuestion:'细胞如何把蛋白送到正确位置？',questionChain:['信号是什么？'],notes:studyTitles.map((title,index)=>({key:'n'+(index+1),title,objective:'理解本段课堂内容',kind:'概念',sourceIds:['L'+(index+1)]})),omissions:[]};
+  else if(user.includes('{"notes"'))content={blocks:(studyPayload(body.messages,'{"notes"').notes||[]).map(studyBlock)};
+  else if(user.includes('{"cards"'))content=user.includes('{"synthesis"')?studyExtras():{issues:[],edits:[],drops:[],coverage:[],linkFixes:[]};
+  else if(user.includes('{"nodes"'))content={nodes:studyTitles.map((_,index)=>({key:'n'+(index+1),points:['要点'],relations:index<11?[{to:'n'+(index+2),type:'先修',reason:'下一步'}]:[]})),comparisons:[]};
+  else if(user.includes('{"titles"'))content={titles:[]};
+  return response({usage:{prompt_tokens:100,completion_tokens:50},choices:[{finish_reason:'stop',message:{content:JSON.stringify(content)}}]});
+ };
+ const h=harness('notes',fetchImpl,audio,{evidence:lectureFixture(),materialSegments:[],cacheDirectory:dir});
+ const quote=await h.cloud.prepare({action:'notes'});
+ await h.cloud.start(quote.id);const item=await waitJob(h,quote.id);
+ assert.equal(item.status,'completed',item.error);
+ const batches=normalizeCalls.length;assert.ok(batches>1,'the lecture spans multiple cleanup batches');
+ const progress=h.records.filter(record=>record.method==='cloud.progress').map(record=>record.params);
+ assert.equal(progress.filter(p=>p.id==='normalize').length,0,'cleanup never reports to the fake normalize id');
+ const cleanup=progress.filter(p=>p.id===quote.id&&p.stage==='generate'&&/^正在整理讲稿 \d+ \/ \d+$/.test(p.message||''));
+ assert.deepEqual(cleanup.map(p=>p.message),Array.from({length:batches},(_,index)=>`正在整理讲稿 ${index+1} / ${batches}`));
+ assert.ok(cleanup.every(p=>p.completedBatches===0),'cleanup progress must not consume writing-stage completedBatches');
+ assert.ok(progress.some(p=>p.id===quote.id&&p.stage==='save'&&p.completedBatches===item.usage.batchesCompleted));
+ const callsBefore=normalizeCalls.length;
+ const cached=harness('notes',fetchImpl,audio,{evidence:lectureFixture(),materialSegments:[],cacheDirectory:dir});
+ const secondQuote=await cached.cloud.prepare({action:'notes'});
+ await cached.cloud.start(secondQuote.id);const second=await waitJob(cached,secondQuote.id);
+ assert.equal(second.status,'completed',second.error);
+ assert.equal(normalizeCalls.length,callsBefore,'second run reuses cached cleanup batches');
+ const cachedProgress=cached.records.filter(record=>record.method==='cloud.progress'&&record.params.id===secondQuote.id).map(record=>record.params);
+ const cachedCleanup=cachedProgress.filter(p=>p.stage==='generate'&&/^正在整理讲稿 \d+ \/ \d+$/.test(p.message||''));
+ assert.deepEqual(cachedCleanup.map(p=>p.message),Array.from({length:batches},(_,index)=>`正在整理讲稿 ${index+1} / ${batches}`));
+ assert.ok(cachedCleanup.every(p=>p.completedBatches===0));
+ assert.equal(cached.records.filter(record=>record.method==='cloud.progress'&&record.params.id==='normalize').length,0);
+ const preview=harness('notes',fetchImpl,audio,{evidence:lectureFixture(),materialSegments:[]});
+ const previewResult=await preview.cloud.shadowNotes({lessonId:'lesson-1'});
+ assert.equal(previewResult.blocks.length,12);
+ assert.equal(preview.records.filter(record=>record.method==='cloud.progress').length,0,'preview cleanup reports no progress');
+ fs.rmSync(dir,{recursive:true,force:true});
 });
 
 test('review pack action builds one batch and reserves one model call', async () => {

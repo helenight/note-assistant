@@ -39,9 +39,9 @@ function createAutoPrep({request,cloud,readKey,onChanged=()=>{},wait=sleep}){
       }
     };
     let job=await run();
-    // Transient transport/format failures get one automatic retry. A second
-    // failure is shown once; it never loops and never resends a finished task.
-    if(job&&job.status==='failed'&&['proofread','organize'].includes(action)){
+    // A failed proofread can have billed batches. Only an explicit new
+    // request may resume it; never immediately replay a rejected call.
+    if(job&&job.status==='failed'&&action==='organize'){
       try{job=await run();}catch{/* keep the first failure for the UI */}
     }
     return job;
@@ -64,7 +64,7 @@ function createAutoPrep({request,cloud,readKey,onChanged=()=>{},wait=sleep}){
     // Proofreading uses courseware and textbook wording. Finish their image
     // recognition first; otherwise the suggestions are built on a half-empty
     // reference set and have to be re-run after a late recognition.
-    for(const material of data.materials||[]){
+    for(let material of data.materials||[]){
       if(cancelled.has(lessonId))return {ready:false,cancelled:true,data};
       if(referenceIds&&!referenceIds.includes(material.id))continue;
       if(imageModes[material.id]===false)continue;
@@ -113,7 +113,7 @@ function createAutoPrep({request,cloud,readKey,onChanged=()=>{},wait=sleep}){
         if(!material||material.materialRole?.role!=='lecture')continue;
         const needsTranscription=material.kind==='audio'&&!material.segments?.some(segment=>segment.text.trim());
         if(needsTranscription){
-          const job=await startJob('audio',{materialId},lessonId);
+          const job=await startJob('audio',{materialId,referenceIds},lessonId);
           if(!job||job.status!=='completed')continue;
           data=await request('lesson.get',{lessonId});
           material=data.materials.find(item=>item.id===materialId);
@@ -133,7 +133,7 @@ function createAutoPrep({request,cloud,readKey,onChanged=()=>{},wait=sleep}){
         }
         // Align the transcript to the textbook before a person sees it.
         try{await request('review.group_sections',{materialId});}catch{}
-        const proof=await startJob('proofread',{materialId},lessonId);
+        const proof=await startJob('proofread',{materialId,referenceIds},lessonId);
         if(!proof||proof.status!=='completed')continue;
         await request('review.auto_decide',{materialId});
         await request('review.auto_apply',{materialId});

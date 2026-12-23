@@ -23,6 +23,18 @@ test('coverageUnits keeps textbook sections and the explicit supplement label', 
   assert.deepEqual(units[2].ids, ['L5', 'L6']);
 });
 
+test('an overlong outline combines related subjects instead of swallowing the final topic', () => {
+  const notes = ['蛋白输入机制','蛋白输出机制','植物细胞壁'].map((title,i)=>({
+    key:'n'+i,title,sourceIds:['L'+(i+1)],objective:'目标'+i,
+  }));
+  const result = coverage.normalizeOutline({notes}, {
+    units:coverage.coverageUnits(lecture),lectureIds:new Set(lecture.map(i=>i.id)),maxNotes:2,
+  });
+  assert.equal(result.notes[1].title, '植物细胞壁');
+  assert.match(result.notes[0].objective,/蛋白输出机制/);
+  assert.deepEqual(result.notes[0].sourceIds,['L1','L2']);
+});
+
 test('normalizeOutline expands unit ids and reports unassigned segments', () => {
   const units = coverage.coverageUnits(lecture);
   const result = coverage.normalizeOutline({
@@ -98,6 +110,13 @@ test('mergeShortNotes merges a fragment without losing sources', () => {
   assert.deepEqual(result.blocks[0].sourceIds, ['L1', 'L2']);
   assert.ok(result.blocks[0].text.includes('## 片段'));
   assert.deepEqual(result.blocks[0].cues, ['线索']);
+});
+
+test('a cited segment is never also counted as an omission', () => {
+  const audit = coverage.coverageAudit([{key:'n1',sourceIds:['L1']}], [],
+    [{sourceIds:['L1','L2'],reason:'重复内容'}], new Set(['L1','L2']));
+  assert.equal(audit.coveredSegments + audit.omittedSegments, audit.totalSegments);
+  assert.deepEqual(audit.omissions[0].sourceIds, ['L2']);
 });
 
 test('coverageAudit reports covered, omitted and unassigned units', () => {

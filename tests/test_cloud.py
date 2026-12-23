@@ -238,6 +238,18 @@ class CloudStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '作答已修改'): self.call('adopt', id=pending)
         self.assertNotIn('score', self.call('job', id=job)['responses']['1'])
 
+    def test_cancelled_manual_preview_cannot_resume_or_bypass_new_edits(self):
+        params = dict(lessonId=self.lesson['id'], preview=True)
+        task = self.store.dispatch('notes.request', params)
+        snap = self.call('snapshot', action='notes', notesTaskId=task['id'])
+        quote = self.call('quote', snapshot=snap, model='fixture', reserved=.1)
+        self.call('quote_cancel', id=quote['id'])
+        self.assertEqual(self.store.dispatch('notes.recover', {}), [])
+        self.assertIsNone(self.store.lesson(self.lesson['id'])['automaticNotes'])
+        self.store.save_segment(self.segment['id'], '新的人工修订。', 1)
+        with self.assertRaisesRegex(ValueError, '未确认'):
+            self.store.dispatch('notes.request', params)
+
     def test_cancelling_a_notes_preview_resets_its_task(self):
         task = self.store.dispatch('notes.request', dict(lessonId=self.lesson['id']))
         snap = self.call('snapshot', action='notes', notesTaskId=task['id'])

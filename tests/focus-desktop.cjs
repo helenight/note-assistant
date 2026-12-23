@@ -54,7 +54,7 @@ const data=()=>request('lesson.get',{lessonId:seeded.lessonId});
     };
   },{segmentText:'这是重点，请理解调节机制。'});
   await page.getByLabel('选择课程',{exact:true}).selectOption(seeded.courseId);await page.getByRole('button',{name:'神经调节',exact:true}).click();
-  await page.getByRole('button',{name:'详细笔记',exact:true}).click();
+  await page.getByRole('button',{name:'笔记',exact:true}).click();
   await page.getByRole('button',{name:'根据录音标出重点',exact:true}).click();
   await page.getByRole('button',{name:'发送资料并开始',exact:true}).click();
   await page.getByRole('button',{name:'采用这份草稿',exact:true}).click();

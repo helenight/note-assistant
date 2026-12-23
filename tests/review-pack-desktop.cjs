@@ -190,6 +190,7 @@ with store.db:
 store.db.close()
 print('running')
 `,root,library],{encoding:'utf8'});
+  await page.getByRole('button',{name:'复习',exact:true}).click();
   await page.getByRole('button',{name:'考前复习',exact:true}).click();
   const headings=['考前优先级','分章速记','名词英译汉','名词解释','选择题','填空题','判断题','简答题','易混对比表','考试型自测','考前 30 分钟'];
   for(const heading of headings)await page.getByRole('heading',{name:heading,exact:true}).waitFor();

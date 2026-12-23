@@ -42,6 +42,7 @@ for(const method of ['card.location','card.list','card.map','card.annotation_add
 exposedMethods.add('pipeline.notes_regenerate');
 exposedMethods.add('pipeline.notes_generate');
 exposedMethods.add('notes.request');
+exposedMethods.add('cloud.quote_cancel');
 exposedMethods.add('pipeline.notes_shadow');
 exposedMethods.add('pipeline.asr_shadow');
 exposedMethods.add('pipeline.transcript_cleanup');
@@ -90,12 +91,13 @@ function billingMonth(value){
 const glossaryDirectory=path.join(dataDirectory,'glossaries');
 // Textbook / courseware term tables live in the data directory so they survive
 // app upgrades. They only feed free ASR hotwords.
-async function glossaryTerms(){
+async function glossaryTerms(courseName){
   const tables=[];
   let names=[];
   try{names=await fs.promises.readdir(glossaryDirectory);}catch{return tables;}
   for(const name of names){
-    if(!name.endsWith('.json'))continue;
+    if(!name.endsWith('.json')||/[._-](?:before|backup|bak|old)(?:[._-]|$)/i.test(name))continue;
+    if(courseName&&name.slice(0,-5)!==courseName)continue;
     try{
       const value=JSON.parse(await fs.promises.readFile(path.join(glossaryDirectory,name),'utf8'));
       if(value&&Array.isArray(value.terms))tables.push(value);
@@ -158,7 +160,7 @@ async function previewPrep(lessonId,options={}){
     for(const material of selected){
       const role=material.materialRole||{};
       if(role.role==='lecture'&&material.kind==='audio'&&!material.segments?.some(segment=>String(segment.text||'').trim())){
-        const quote=await cloud.prepare({action:'audio',materialId:material.id});
+        const quote=await cloud.prepare({action:'audio',materialId:material.id,estimateOnly:true});
         quotes.push(quote.id);items.push({quoteId:quote.id,materialId:material.id,name:material.name,action:'audio',reserved:quote.reserved,seconds:quote.seconds});
       }else if(needsReferenceRecognition(material,selection.image(material.id))){
         const quote=await cloud.prepare({action:'image',materialId:material.id});
@@ -373,7 +375,7 @@ app.whenReady().then(async () => {
       return {data:await request('lesson.get',{lessonId:params.lessonId}),report:{...result.report,batches:result.batches,cost:result.cost,usage:result.usage,glossaryUsed:result.glossaryUsed,changedSegments:saved.changed,model:result.model}};
     }
     if(method==='pipeline.auto_prep')return autoPrep.run({lessonId:params.lessonId,materialIds:params.materialIds||[]});
-    if(method==='notes.request')return notes.request({lessonId:params.lessonId,requireTextbook:true});
+    if(method==='notes.request')return notes.request({lessonId:params.lessonId,requireTextbook:true,preview:params.preview===true});
     if(method==='pipeline.notes_generate'){await notes.request({lessonId:params.lessonId,requireTextbook:true,...(params.refineJobId?{refineJobId:params.refineJobId,...(params.verifiedDoubts?{verifiedDoubts:params.verifiedDoubts}:{})}:{})});return request('lesson.get',{lessonId:params.lessonId});}
     if(method==='pipeline.notes_retry'||method==='pipeline.notes_regenerate'){await notes.request({lessonId:params.lessonId,requireTextbook:true});return request('lesson.get',{lessonId:params.lessonId});}
     const result=await request(method, params);

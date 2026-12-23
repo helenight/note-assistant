@@ -74,14 +74,19 @@ def notes_next(store, lesson_id=None):
     return None
 
 
-def references(store, material):
+def references(store, material, reference_ids=None, *, terms_only=False):
     result=[];unavailable=[];size=0
     for other in store.rows("SELECT * FROM materials WHERE lesson_id=? AND id<>? AND id NOT IN (SELECT id FROM deleted_records WHERE table_name='materials') ORDER BY created,rowid",(material['lesson_id'],material['id'])):
         if other['kind']=='audio': continue
-        role=store.material_roles.purpose(store,other)['role']
+        if reference_ids is not None and other['id'] not in reference_ids:continue
+        purpose=store.material_roles.purpose(store,other)
+        role=purpose['role']
+        if role=='ignore':continue
+        if terms_only and (not purpose['use']['terms'] or other['kind'] not in {'pdf','slides','image','text'}):continue
         spans=store.rows('SELECT * FROM segments WHERE material_id=? AND active=1 ORDER BY position,id',(other['id'],))
         found=False
         for span in spans:
+            if not store.cloud_store.segment_in_scope(span,purpose):continue
             # Unchecked references use immutable extraction; later automatic edits
             # cannot invalidate another queued document's source anchors.
             mode=store.db.execute('SELECT mode FROM segment_review_mode WHERE segment_id=?',(span['id'],)).fetchone()
@@ -97,6 +102,7 @@ def references(store, material):
             if size+len(text)>1200000:
                 unavailable.append(other['name']+'（超出检索范围）');continue
             result.append(dict(id=span['id'],materialId=other['id'],version=span['version'],reviewed=human,sourceReviewed=bool(span['reviewed']),basis=basis,text=text,sourceViewVersion=1,location=other['name']+' / '+span['page'],kind=other['kind'],role=role))
+            if not purpose['use']['terms']:result[-1]['useTerms']=False
             size+=len(text)
         if not found: unavailable.append(other['name']+'（尚无识别文字）')
     return result,list(dict.fromkeys(unavailable))
@@ -213,8 +219,15 @@ def refresh_automatic_references(store, material_id):
 
 def after_review(store, material_id):
     row=store.db.execute('SELECT * FROM material_pipeline WHERE material_id=?',(material_id,)).fetchone()
-    if row and row['state']=='awaiting_review' and resolved(store,material_id):
-        with store.db:store.db.execute("UPDATE material_pipeline SET state='queued_organize',error=NULL,updated=? WHERE material_id=?",(stamp(),material_id))
+    if not row or row['state']!='awaiting_review':return
+    if store.db.execute("SELECT 1 FROM segments WHERE material_id=? AND active=1 AND reviewed=0 AND TRIM(text)<>'' LIMIT 1",(material_id,)).fetchone():
+        return
+    if resolved(store,material_id):
+        # Current automatic pre-processing ends at human review. Only the
+        # legacy pipeline has an additional organisation step.
+        snap=json.loads(store.cloud_store.job(store,row['proof_job'])['snapshot']) if row['proof_job'] else {}
+        state='ready' if snap.get('handsFree') else 'queued_organize'
+        with store.db:store.db.execute("UPDATE material_pipeline SET state=?,error=NULL,updated=? WHERE material_id=?",(state,stamp(),material_id))
 
 
 def dispatch(store, method, p):

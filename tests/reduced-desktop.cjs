@@ -44,7 +44,7 @@ const wait=async fn=>{const end=Date.now()+60000;while(Date.now()<end){if(await 
  assert.equal(await app.evaluate(()=>globalThis.__fixtureCalls),count);assert.equal(latest.usage.prompt_tokens,0);assert.equal(latest.result.quality.incremental.reusedUnits,2);assert.deepEqual(after.blocks.map(b=>b.id),first.blocks.map(b=>b.id));
  assert(after.blocks[0].annotations.some(a=>a.text==='增量更新时保留的个人批注'));assert.equal(after.blocks[0].links.length,0);assert.equal(after.blocks[1].links.length,0);
  assert.deepEqual(errors,[]);assert.deepEqual(await app.evaluate(()=>globalThis.__unexpectedNetwork),[]);
- await page.getByRole('button',{name:'详细笔记',exact:true}).click();await page.getByText('结构与功能',{exact:true}).first().waitFor();
+ await page.getByRole('button',{name:'笔记',exact:true}).click();await page.getByText('结构与功能',{exact:true}).first().waitFor();
  if(flash1017)assert(jobs.some(j=>j.model==='deepseek-v4.1-flash-1017'));
  const result={packaged:true,version,flash1017,manualSourceConfirmations:0,automaticImportToNotes:true,workflow:job.result.quality.workflow,unchangedRegenerationNewRequests:0,annotationsPreserved:true,stableCardIds:true,deletedLinksStayDeleted:true,firstFixtureRequests:count,errors,paidCloudRequests:0,modelSemanticQualityValidated:false,library};
  const png=await Promise.race([app.evaluate(async({BrowserWindow})=>(await BrowserWindow.getAllWindows()[0].capturePage(undefined,{stayHidden:false,stayAwake:true})).toPNG().toString('base64')).catch(()=>null),new Promise(r=>setTimeout(()=>r(null),6000))]);

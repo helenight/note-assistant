@@ -189,16 +189,26 @@ function normalizeOutline(outline, {
     }
     omitted.push({ sourceIds: ids, reason });
   }
-  // More than maxNotes: merge adjacent notes under the same textbook section.
+  // Prefer adjacent topics sharing a section or lecture evidence. A missing
+  // textbookSection is common and must not force every merge onto the last card.
   while (notes.length > maxNotes) {
-    let index = -1;
+    let index = 0, best = -Infinity;
     for (let i = 0; i < notes.length - 1; i += 1) {
-      if (notes[i].textbookSection && notes[i].textbookSection === notes[i + 1].textbookSection) { index = i; break; }
+      const left = notes[i], right = notes[i + 1];
+      const sameSection = left.textbookSection && left.textbookSection === right.textbookSection;
+      const overlap = left.sourceIds.filter(id => right.sourceIds.includes(id)).length;
+      const size = left.sourceIds.length + right.sourceIds.length;
+      let sharedTitle = 0;
+      for (let k = 0; k + 1 < left.title.length; k++) {
+        if (right.title.includes(left.title.slice(k, k + 2))) sharedTitle++;
+      }
+      const score = (sameSection ? 2 : 0) + 2 * overlap / size
+        + 2 * sharedTitle / (left.title.length + right.title.length) + 1 / (size + 1);
+      if (score > best) { best = score; index = i; }
     }
-    if (index < 0) index = notes.length - 2;
     const target = notes[index], extra = notes[index + 1];
     target.sourceIds = [...new Set([...target.sourceIds, ...extra.sourceIds])];
-    target.objective = target.objective || extra.objective;
+    target.objective = [target.objective, extra.title, extra.objective].filter(Boolean).join('；');
     notes.splice(index + 1, 1);
   }
   const assigned = new Set(notes.flatMap(note => note.sourceIds));
@@ -314,7 +324,14 @@ function attachUnassigned(blocks, units, unassigned) {
 function coverageAudit(blocks, units, omissions, lectureIds) {
   const lecture = lectureIds instanceof Set ? lectureIds : new Set(lectureIds || []);
   const assigned = new Set((blocks || []).flatMap(block => block.sourceIds || []).filter(id => lecture.has(id)));
-  const omitted = new Set((omissions || []).flatMap(item => item.sourceIds || []).filter(id => lecture.has(id)));
+  const omitted = new Set();
+  const effectiveOmissions = [];
+  for (const item of omissions || []) {
+    const sourceIds = [...new Set(item.sourceIds || [])].filter(id => lecture.has(id) && !assigned.has(id) && !omitted.has(id));
+    if (!sourceIds.length) continue;
+    for (const id of sourceIds) omitted.add(id);
+    effectiveOmissions.push({ sourceIds, reason: item.reason });
+  }
   const unassigned = [...lecture].filter(id => !assigned.has(id) && !omitted.has(id));
   const unitRows = (units || []).map(unit => {
     const noteKeys = (blocks || []).filter(block => (block.sourceIds || []).some(id => unit.ids.includes(id))).map(block => block.key);
@@ -337,7 +354,7 @@ function coverageAudit(blocks, units, omissions, lectureIds) {
     omittedSegments: [...lecture].filter(id => omitted.has(id)).length,
     totalSegments: total,
     units: unitRows,
-    omissions: (omissions || []).map(item => ({ sourceIds: item.sourceIds.slice(), reason: item.reason })),
+    omissions: effectiveOmissions,
     unassigned,
   };
 }

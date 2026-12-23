@@ -1,0 +1,39 @@
+/* Compact reading surface: keep the study pack focused on the throughline and body. */
+.study-pack { color: var(--ink); }
+.study-pack h1,
+.study-pack h2,
+.study-pack h3,
+.study-pack .study-subtitle,
+.study-pack summary { font-family: var(--serif); }
+
+.study-cover { padding: 2px 0 18px; margin-bottom: 10px; border-bottom-color: var(--accent); }
+.study-cover-top { align-items: flex-start; justify-content: space-between; gap: 18px; }
+.study-cover-top h1 { flex: 1; min-width: 0; margin: 4px 0 5px; font-size: clamp(28px, 2.6vw, 36px); line-height: 1.25; }
+.study-cover-top .primary { flex-shrink: 0; margin-top: 2px; }
+
+.study-throughline { margin-top: 14px; padding: 12px 16px; border-color: #C9DCCF; background: var(--pale); color: var(--ink); font-size: 15px; line-height: 1.85; }
+.study-throughline strong { color: var(--accent); }
+
+.study-meta-details { margin-top: 14px; padding-top: 9px; border-top: 1px solid var(--line); }
+.study-meta-details > summary { display: inline-flex; align-items: center; gap: 6px; list-style: none; padding: 2px 0; color: var(--muted); font-size: 12px; font-weight: 600; }
+.study-meta-details > summary::-webkit-details-marker { display: none; }
+.study-meta-details > summary::before { content: '▸'; color: var(--accent); font-size: 11px; }
+.study-meta-details[open] > summary::before { content: '▾'; }
+.study-meta-details[open] > summary { color: var(--ink); }
+.study-meta-details .study-meta { margin-top: 10px; }
+
+.study-overview > summary { display: flex; align-items: center; gap: 8px; list-style: none; padding-bottom: 8px; border-bottom: 1px solid var(--line); color: var(--ink); }
+.study-overview > summary::-webkit-details-marker { display: none; }
+.study-overview > summary::before { content: '▸'; color: var(--accent); font-size: 12px; }
+.study-overview[open] > summary { margin-bottom: 15px; }
+.study-overview[open] > summary::before { content: '▾'; }
+.study-overview > summary h2 { margin: 0; padding: 0; border: 0; font-size: 23px; line-height: 1.4; color: var(--ink); }
+.study-overview .study-nav-grid { margin-top: 0; }
+.study-overview .study-nav-grid-list { margin-top: 14px; }
+
+.usage-warning-visible { margin: 0 0 10px; padding: 9px 12px; border: 1px solid #EEDDBD; border-radius: 7px; background: #FFF8EA; color: #72521E; font-family: var(--sans); font-size: 12px; line-height: 1.7; }
+
+@media (max-width: 700px) {
+  .study-cover-top { flex-direction: column; }
+  .study-cover-top .primary { align-self: flex-start; }
+}

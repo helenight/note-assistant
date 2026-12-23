@@ -11,10 +11,11 @@ export function MaterialUsageReport({data,onOpen,onSetPrimary,onSetDuration}:{da
   for(const material of materials)counts[roleOf(material) as keyof typeof counts]++;
   const noLecture=!materials.some(m=>m.materialRole?.role==='lecture'&&m.segments.some(s=>s.reviewed&&s.text.trim()));
   const rows=[...materials].sort((a,b)=>(rank[roleOf(a)]??9)-(rank[roleOf(b)]??9));
-  return <details className="usage-report" open={noLecture}>
+  return <>
+    {noLecture&&<p className="warning usage-warning usage-warning-visible">本课没有已确认的课堂主源，不会生成课堂笔记。请导入并确认课堂转写，或在资料校对页把实际转写设为“课堂主源”；若只有课件，可先设为“正式课件”，但结果会标记为非课堂笔记。</p>}
+    <details className="usage-report">
     <summary>资料使用报告 · {materials.length} 份资料 · 课堂主源 {counts.lecture} / 教材 {counts.textbook} / 正式课件 {counts.courseware} / 参考资料 {counts.reference} / 不使用 {counts.ignore}</summary>
     <div className="duration-control">课时长度 <input key={data.durationMinutes} type="number" min={5} max={300} defaultValue={data.durationMinutes??90} disabled={!onSetDuration} onBlur={event=>{const value=Number(event.currentTarget.value);if(Number.isFinite(value)&&value>=5&&value<=300)onSetDuration?.(value);}}/> 分钟 · 目标 {data.cardTarget?.min??8}–{data.cardTarget?.max??12} 张核心卡</div>
-    {noLecture&&<p className="usage-warning">本课没有已确认的课堂主源，不会生成课堂笔记。请导入并确认课堂转写，或在资料校对页把实际转写设为“课堂主源”；若只有课件，可先设为“正式课件”，但结果会标记为非课堂笔记。</p>}
     <table>
       <thead><tr><th>资料</th><th>用途</th><th>已确认</th><th>已用页</th><th>状态</th></tr></thead>
       <tbody>{rows.map(material=>{
@@ -23,12 +24,14 @@ export function MaterialUsageReport({data,onOpen,onSetPrimary,onSetDuration}:{da
         const total=report?.totalSegments??material.segments.length;
         const used=report?.usedPages?.length??0;
         const pages=report?.pageCount??0;
-        const scanned=!total&&['pdf','slides','image'].includes(material.kind);
-        const state=scanned?'扫描件 · 未识别文字':report?.unusedReason||'已进入笔记';
+        const noSegments=!total;
+        const scanned=noSegments&&['pdf','slides','image'].includes(material.kind);
+        const textEmpty=noSegments&&material.kind==='text';
+        const state=scanned?'扫描件 · 未识别文字':material.kind==='audio'&&noSegments?'录音 · 待转写':textEmpty?'文字稿 · 无片段':report?.unusedReason||'已进入笔记';
         return <tr key={material.id}>
           <td><button className="small" onClick={()=>onOpen(material.id)} title={material.name}>{material.name}</button>{report?.duplicateOf&&<small className="usage-duplicate">与另一份资料重复</small>}</td>
           <td>{purposeName(material)}</td>
-          <td>{total?`${reviewed}/${total} 段`:'扫描件 · 无文字'}</td>
+          <td>{total?`${reviewed}/${total} 段`:scanned?'扫描件 · 无文字':material.kind==='audio'?'录音 · 待转写':textEmpty?'无片段':'—'}</td>
           <td>{pages?`${used}/${pages} 页`:'—'}</td>
           <td className={state==='已进入笔记'?'usage-ok':'usage-muted'}>{state}{report?.note?` · ${report.note}`:''}</td>
         </tr>;
@@ -59,5 +62,6 @@ export function MaterialUsageReport({data,onOpen,onSetPrimary,onSetDuration}:{da
         </tr>)}</tbody></table>
       <p className="usage-footnote">只显示每个知识单元前 8 个候选页；分数是页/标题词面相关度，录音标记和课堂提到的页码会额外加分。</p>
     </details>}
-  </details>;
+    </details>
+  </>;
 }

@@ -10,6 +10,8 @@ const root=path.resolve(__dirname,'..');
 const output=path.join(root,'.test-artifacts','study-notes-desktop-'+Date.now());fs.mkdirSync(output,{recursive:true});
 const library=path.join(output,'library');
 const lecture=path.join(output,'课堂转写.txt');
+const audio=path.join(output,'课堂录音.mp3');
+fs.writeFileSync(audio,require('./audio-fixture.cjs')({vbr:true}));
 const topics=['外膜受体TOM20','外膜通道TOM40','内膜通道TIM','基质导肽切除','分子伴侣作用','蛋白折叠限制','信号序列类型','过氧化物酶体信号','内质网信号肽','叶绿体转运','膜接触位点','转运能量条件'];
 fs.writeFileSync(lecture,topics.map((title,index)=>`${title}第${index+1}段：TOM20识别导肽，TOM40形成通道，蛋白进入基质后导肽被切除。这一段还说明了膜转运的方向、条件和实验对照，属于课堂知识。`).join('\n\n'),'utf8');
 const python=path.join(root,'.venv','Scripts','python.exe');
@@ -22,12 +24,28 @@ store=Store(Path(sys.argv[2]))
 course=store.create_course('细胞生物学')
 lesson=store.create_lesson(course['id'],'细胞内蛋白分选','第一章')
 material=store.import_material(lesson['id'],sys.argv[3])['materials'][0]
-for segment in material['segments']:
-    store.confirm_segment(segment['id'],1)
+recording=store.import_material(lesson['id'],sys.argv[4])['materials'][-1]
+mid=material['id']
+store.dispatch('review.audio_link',dict(materialId=mid,audioId=recording['id']))
+store.dispatch('review.timing',dict(segmentId=material['segments'][0]['id'],expectedVersion=1,start=.15,end=.65))
+snap=store.dispatch('cloud.snapshot',dict(action='proofread',materialId=mid,automatic=True,handsFree=True))
+job=store.dispatch('cloud.quote',dict(snapshot=snap,reserved=.1,model='fixture'))
+store.dispatch('cloud.claim',dict(id=job['id']))
+results=[]
+for i,segment in enumerate(material['segments']):
+    edits=[]
+    for before,after in ([('识别','辨认'),('形成','构成')] if i==0 else [('通道','通路')] if i==1 else []):
+        start=segment['text'].index(before)
+        edits.append(dict(start=start,end=start+len(before),before=before,after=after,kind='文字',confidence='需确认',reason='请回听',sourceIds=[]))
+    results.append(dict(segmentId=segment['id'],page=segment['page'],edits=edits))
     with store.db: store.db.execute('INSERT OR REPLACE INTO segment_sections VALUES(?,?,?)',(segment['id'],'第一节 细胞器',0))
-print(json.dumps({'lessonId':lesson['id'],'segmentIds':[segment['id'] for segment in material['segments']]},ensure_ascii=False))
+store.dispatch('cloud.finish',dict(id=job['id'],result=dict(segments=results),cost=0))
+store.dispatch('cloud.adopt',dict(id=job['id']))
+store.dispatch('review.auto_apply',dict(materialId=mid))
+store.dispatch('review.normalize_segments',dict(materialId=mid,items=[],confirmClean=True))
+print(json.dumps({'lessonId':lesson['id'],'courseId':course['id'],'materialId':mid,'segmentIds':[segment['id'] for segment in material['segments']]},ensure_ascii=False))
 store.db.close()
-`,root,library,lecture],{encoding:'utf8'}));
+`,root,library,lecture,audio],{encoding:'utf8'}));
 const env={...process.env,NOTE_ASSISTANT_TEST_MODE:'1',NOTE_ASSISTANT_DATA_DIR:library};delete env.ELECTRON_RUN_AS_NODE;
 const checks=[],errors=[];let app,page;
 const check=name=>{checks.push(name);console.log('PASS '+name);};
@@ -92,9 +110,51 @@ async function wait(predicate,timeout=45000){const start=Date.now();while(Date.n
       return new Response(JSON.stringify({usage:{prompt_tokens:100,completion_tokens:50},choices:[{finish_reason:'stop',message:{content:JSON.stringify(result)}}]}),{status:200,headers:{'Content-Type':'application/json'}});
     };
   },seeded.segmentIds);
-  const quote=await page.evaluate(({lessonId})=>window.noteAssistant.prepareCloud({action:'notes',lessonId}),{lessonId:seeded.lessonId});
-  assert(quote&&quote.id,'cost preview returned a job');
-  await page.evaluate(id=>window.noteAssistant.startCloud(id),quote.id);
+  const button=(name,scope=page)=>scope.getByRole('button',{name,exact:true});
+  const current=async()=>(await request('lesson.get',{lessonId:seeded.lessonId})).materials.find(m=>m.id===seeded.materialId);
+  await page.getByLabel('选择课程',{exact:true}).selectOption(seeded.courseId);
+  await button('细胞内蛋白分选').click();
+  await button('资料校对').click();
+  await page.getByLabel('选择校对资料',{exact:true}).selectOption(seeded.materialId);
+  await page.getByLabel('只看需确认',{exact:false}).check();
+  const row=i=>page.locator('#slide-review-'+seeded.segmentIds[i]);
+  await button('回听本段',row(0)).click();
+  await wait(()=>page.locator('audio').evaluate(a=>a.paused&&a.currentTime>=.65&&a.currentTime<1.1));
+  check('录音定位并在本段结束处停止');
+  await button('仅采用此条',row(0)).first().click();
+  await button('采用建议并完成',row(0)).waitFor();
+  let first=(await current()).segments[0];
+  assert(!first.reviewed&&first.text.includes('辨认')&&first.text.includes('形成'));
+  await button('忽略',row(0)).click();
+  await row(0).locator('.proofread-suggestions').waitFor({state:'detached'});
+  assert(!(await current()).segments[0].reviewed);
+  await button('校对完成',row(0)).click();
+  await wait(async()=>(await current()).segments[0].reviewed);
+  await button('忽略',row(1)).click();
+  await row(1).locator('.proofread-suggestions').waitFor({state:'detached'});
+  assert(!(await current()).segments[1].reviewed);
+  await assert.rejects(page.evaluate(id=>window.noteAssistant.prepareCloud({action:'notes',lessonId:id}),seeded.lessonId),/未确认/);
+  assert.equal(await app.evaluate(()=>globalThis.__studyCalls.models),0);
+  check('采用一条不丢其他建议，忽略后仍显示待确认，生成前拦截未核对段落');
+  await button('逐段校对').click();
+  const draft=page.getByLabel('校对文字',{exact:true});
+  await draft.fill((await draft.inputValue())+'人工核对。');
+  await button('校对完成').click();
+  await wait(async()=>{const m=await current();return m.segments.every(s=>s.reviewed)&&m.segments[1].text.endsWith('人工核对。')&&m.pipeline.state==='ready';});
+  check('人工修改、确认后课堂转写就绪');
+  await button('笔记').click();
+  await button('生成本课笔记').first().click();
+  const send=button('发送资料并开始');
+  await send.waitFor();
+  await page.locator('.budget-preview').waitFor();
+  assert.equal(await app.evaluate(()=>globalThis.__studyCalls.models),0);
+  await button('取消',page.getByRole('dialog')).click();
+  await wait(async()=>!(await request('lesson.get',{lessonId:seeded.lessonId})).automaticNotes);
+  assert.equal(await app.evaluate(()=>globalThis.__studyCalls.models),0);
+  check('手动生成先预览费用，取消不发送请求且可重新预览');
+  await button('生成本课笔记').first().click();
+  await send.click();
+  await button('关闭',page.getByRole('dialog')).first().click();
   await wait(async()=>{
     const data=await request('lesson.get',{lessonId:seeded.lessonId});
     return data.blocks.length>=12;
@@ -109,15 +169,19 @@ async function wait(predicate,timeout=45000){const start=Date.now();while(Date.n
     assert(!nodes.some(node=>node.type==='noteDetails'&&String((node.attrs||{}).title||'').includes('展开完整解释')),`${block.title} is not folded into expandable details`);
   }
   assert(data.blocks.some(item=>(item.links||[]).length>0),'automatic card links are stored');
-  const job=await request('cloud.job',{id:quote.id});
+  const jobs=(await request('cloud.list')).filter(j=>j.action==='notes');
+  assert.equal(jobs.length,1);
+  const job=await request('cloud.job',{id:jobs[0].id});
   const titles=(job.result&&job.result.summary||[]).map(item=>item.title);
   for(const title of ['本课总结','常见混淆','考试型自测','复习计划','覆盖与出处'])assert(titles.includes(title),title);
   assert.equal(job.result.quality.workflow,'study_notes_v1');
   assert.equal(job.result.quality.coverage.rate,1);
   assert(titles.includes('横向对比'),'横向对比');
   const summaryTab=page.getByRole('button',{name:'复习摘要',exact:true});
+  await page.getByRole('button',{name:'复习',exact:true}).click();
   await summaryTab.waitFor();
   await summaryTab.click();
+  await page.locator('.study-pack details').filter({hasText:'本课导航'}).locator('summary').click();
   await page.getByRole('heading',{name:'本课导航',exact:true}).waitFor();
   await page.getByRole('heading',{name:'横向对比',exact:true}).waitFor();
   await page.getByRole('heading',{name:'复习计划',exact:true}).waitFor();

@@ -32,6 +32,7 @@ async function close(){if(app){await app.evaluate(({BrowserWindow,app})=>{for(co
     {type:'paragraph',content:[{type:'text',text:'该过程消耗 ATP，每循环转运 3 个钠离子和 2 个钾离子。'}]}
   ]};
   await request('block.save',{blockId:block.id,title:'钠钾泵的工作机制',kind:'机制',content,sources:[],expectedVersion:block.version});
+  await page.getByRole('button',{name:'复习',exact:true}).click();
   await page.getByRole('button',{name:'复习卡片',exact:true}).click();
   await page.getByRole('heading',{name:'复习卡片',exact:true}).waitFor();
   await page.getByText('请用自己的话说明「工作机制」的核心结论或关键机制。',{exact:false}).or(page.getByText('填空：',{exact:false})).first().waitFor();

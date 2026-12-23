@@ -5,10 +5,10 @@ import {useDialogFocus} from './UI';
 
 const api=window.noteAssistant;
 const roles=[
-  {key:'textbook',title:'教材',text:'教材 PDF 或扫描件。导入后用途为“教材”，提供章节层级和术语。',icon:FileText},
-  {key:'lecture',title:'录音',text:'课堂录音。导入后用途为“课堂主源”，开始预校对时再转写。',icon:Headphones},
-  {key:'courseware',title:'课件',text:'PPT 或课件 PDF。导入后用途为“正式课件”，只补充术语、图表和页内细节。',icon:Presentation},
-  {key:'image',title:'照片',text:'板书或资料照片。导入后可识别图片文字，再逐段校对。',icon:ImageIcon},
+  {key:'textbook',title:'教材',text:'教材 PDF 或扫描件，按需导入。导入后用途为“教材”，提供章节层级和术语。',icon:FileText},
+  {key:'lecture',title:'录音',text:'课堂录音或文字稿（如转写稿 TXT）。导入后用途为“课堂主源”；录音可在开始预校对时再转写。',icon:Headphones},
+  {key:'courseware',title:'课件',text:'PPT 或课件 PDF，按需导入。导入后用途为“正式课件”，只补充术语、图表和页内细节。',icon:Presentation},
+  {key:'image',title:'照片',text:'板书或资料照片，按需导入。导入后可识别图片文字，再逐段校对。',icon:ImageIcon},
 ] as const;
 
 function names(data:LessonData,key:string){
@@ -45,7 +45,7 @@ export function LessonImport({data,disabled,onClose,onData,onError,onStartPrep}:
     <section ref={panel} className="modal import-modal" role="dialog" aria-modal="true" aria-label="导入本课资料" tabIndex={-1}>
       <div className="modal-header"><h2>导入本课资料</h2><button className="quiet icon-button" aria-label="关闭导入窗口" onClick={onClose}>×</button></div>
       <div className="modal-body">
-        <p className="modal-hint">教材、录音、课件分开导入。导入只保存文件，不会自动转写、识别或预校对；确认三类资料后，点“开始预校对”。</p>
+        <p className="modal-hint">录音或转写稿可开始预校对，教材、课件和照片按需导入。导入只保存文件，不会自动转写、识别或预校对；确认后在下方点“开始预校对”。</p>
         <div className="import-slots">
           {roles.map(({key,title,text,icon:Icon})=>{
             const rows=names(data,key);
@@ -58,7 +58,7 @@ export function LessonImport({data,disabled,onClose,onData,onError,onStartPrep}:
         {notice&&<p role="status" className="modal-hint">{notice}</p>}
       </div>
       <div className="modal-footer">
-        <span className="muted">{lecture.length?'资料已准备好，点“开始预校对”后才会调用 AI。':'请先在“录音”区域导入课堂录音。'}</span>
+        <span className="muted">{lecture.length?'资料已准备好，点“开始预校对”后才会调用 AI。':'请先在“录音”区域导入课堂录音或文字稿。'}</span>
         <button onClick={onClose}>关闭</button>
         <button className="primary" disabled={disabled||!!busy||!lecture.length} onClick={onStartPrep}>开始预校对</button>
       </div>

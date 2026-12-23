@@ -58,10 +58,11 @@ function apply(cards, evidenceById, {glossary = new Set()} = {}) {
   const report = [];
   for (const card of cards) {
     card.text = stripInlineIds(card.text);
+    if (card.expandedDetails) card.expandedDetails = stripInlineIds(card.expandedDetails);
     const ids = Array.isArray(card.sourceIds) ? card.sourceIds : [];
     const evidence = ids.map(id => evidenceById.get ? evidenceById.get(id) : evidenceById[id]).filter(text => typeof text === 'string' && text.trim());
     if (!evidence.length) continue;
-    const terms = unsupported(card.text, evidence, glossary);
+    const terms = unsupported([card.text, card.expandedDetails].join('\n'), evidence, glossary);
     if (!terms.length) continue;
     flagged++;
     card.termChecks = { version, unverified: terms };

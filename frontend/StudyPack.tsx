@@ -4,6 +4,7 @@ import {formatTime} from './TimeLabel';
 import {FormattedText} from './MathUI';
 import {InlineText} from './Formatting';
 import type {CloudJob, Lesson} from './types';
+import './reading-compact.css';
 
 type StudyLink={to?:string;type?:string;reason?:string};
 type StudyBlock={key?:string;title?:string;links?:StudyLink[]};
@@ -86,8 +87,8 @@ function Navigation({item,blocks,byKey}:{item?:SummaryItem;blocks:StudyBlock[];b
   const navigation=item?parseNavigation(item.text):{throughline:'',coreQuestion:'',questions:[]};
   const links=blocks.flatMap(block=>(block.links||[]).map(link=>({block,link}))).filter(item=>item.link.to&&byKey.has(item.link.to));
   if(!navigation.coreQuestion&&!navigation.questions.length&&!blocks.length)return null;
-  return <section className="study-section study-overview">
-    <h2>本课导航</h2>
+  return <details className="study-section study-overview">
+    <summary><h2>本课导航</h2></summary>
     <div className="study-nav-grid">
       {navigation.coreQuestion&&<div className="study-nav-card"><h3>核心问题</h3><p><StudyText text={navigation.coreQuestion}/></p></div>}
       {!!navigation.questions.length&&<div className="study-nav-card"><h3>问题链</h3><ol>{navigation.questions.map((question,index)=><li key={index}><StudyText text={question}/></li>)}</ol></div>}
@@ -96,7 +97,7 @@ function Navigation({item,blocks,byKey}:{item?:SummaryItem;blocks:StudyBlock[];b
       <div className="study-nav-card"><h3>目录</h3><ol className="study-toc">{blocks.map((block,index)=><li key={index}>N{index+1} · {block.title||'知识卡片'}</li>)}</ol></div>
       {!!links.length&&<div className="study-nav-card"><h3>笔记之间的关系</h3><ul className="study-relations">{links.map(({link},index)=>{const target=byKey.get(link.to!)!;return <li key={index}>N{target.index+1} {target.block.title}：{link.reason||link.type||'与当前卡片相关'}</li>;})}</ul></div>}
     </div>}
-  </section>;
+  </details>;
 }
 
 function CoverageSection({item,quality,byKey}:{item?:SummaryItem;quality?:StudyQuality;byKey:Map<string,{block:StudyBlock;index:number}>}){
@@ -127,26 +128,28 @@ export function StudyPack({lesson,courseName,job,summaryJob,onLaunch}:{lesson:Le
   const generated=active?.progress?.updatedAt||active?.created;
   const count=blocks.length;
   const throughline=navigation?parseNavigation(navigation.text).throughline:'';
-  if(!active)return <div className="study-pack"><header className="study-cover"><div className="study-cover-top"><span className="study-eyebrow">学习包 · Lecture Study Notes</span><button className="primary" onClick={()=>void onLaunch({action:'summary',lessonId:lesson.id})}><Sparkles size={15}/>生成复习摘要</button></div><h1>{lesson.title}</h1><div className="study-subtitle">{courseName||'本课学习包'}</div></header><div className="study-empty"><p className="muted">先确认资料，再生成摘要。生成详细笔记时也会同时生成一份学习包。</p></div></div>;
+  if(!active)return <div className="study-pack"><header className="study-cover"><div className="study-cover-top"><h1>{lesson.title}</h1><button className="primary" onClick={()=>void onLaunch({action:'summary',lessonId:lesson.id})}><Sparkles size={15}/>生成复习摘要</button></div><div className="study-subtitle">{courseName||'本课学习包'}</div></header><div className="study-empty"><p className="muted">先确认资料，再生成摘要。生成详细笔记时也会同时生成一份学习包。</p></div></div>;
   return <div className="study-pack">
     <header className="study-cover">
-      <div className="study-cover-top"><span className="study-eyebrow">学习包 · Lecture Study Notes</span><button className="primary" title="只更新本页的摘要、复习计划与覆盖说明，不改写详细笔记" onClick={()=>void onLaunch({action:'summary',lessonId:lesson.id})}><Sparkles size={15}/>重新生成摘要</button></div>
-      <h1>{lesson.title}</h1>
+      <div className="study-cover-top"><h1>{lesson.title}</h1><button className="primary" title="只更新本页的摘要、复习计划与覆盖说明，不改写详细笔记" onClick={()=>void onLaunch({action:'summary',lessonId:lesson.id})}><Sparkles size={15}/>重新生成摘要</button></div>
       <div className="study-subtitle">{courseName||'本课学习包'}</div>
-      <div className="study-meta">
-        <div><b>生成</b>{generated?formatTime(generated):'已保存'}</div>
-        <div><b>全课</b>{count} 张原子卡片</div>
-        {!!quality?.coverage?.rate&&<div><b>覆盖</b>{(quality.coverage.rate*100).toFixed(1)}% 已校对内容</div>}
-        <div><b>原则</b>只依据已确认资料，不补写课外内容</div>
-      </div>
       {throughline&&<div className="study-throughline"><strong>一句话主线：</strong><StudyText text={throughline}/></div>}
       {active.stale&&<div className="warning">资料或笔记已经修改，学习包需要重新生成。</div>}
+      <details className="study-meta-details">
+        <summary>生成范围与原则</summary>
+        <div className="study-meta">
+          <div><b>生成</b>{generated?formatTime(generated):'已保存'}</div>
+          <div><b>全课</b>{count} 张原子卡片</div>
+          {!!quality?.coverage?.rate&&<div><b>覆盖</b>{(quality.coverage.rate*100).toFixed(1)}% 已校对内容</div>}
+          <div><b>原则</b>只依据已确认资料，不补写课外内容</div>
+        </div>
+      </details>
     </header>
-    <Navigation item={navigation} blocks={blocks} byKey={byKey}/>
     {synthesis&&<section className="study-section"><h2>本课总结</h2><div className="study-synthesis">{lines(synthesis.text).map((line,index)=><p key={index}><StudyText text={stripNumber(line)}/></p>)}</div></section>}
     {!!comparisons.length&&<section className="study-section"><h2>横向对比</h2>{comparisons.map((table,index)=><div className="study-comparison" key={index}>{table.title&&<h3><StudyText text={table.title}/></h3>}<StudyTable columns={table.columns} rows={table.rows}/></div>)}</section>}
     {confusions&&<section className="study-section"><h2>常见混淆</h2><div className="study-confusions">{lines(confusions.text).map((line,index)=>{const parts=confusionParts(stripNumber(line));return <div className="study-confusion-row" key={index}>{parts?<><p><b>容易混淆：</b><StudyText text={parts.wrong}/></p><p><b>正确理解：</b><StudyText text={parts.right}/></p>{parts.why&&<p><b>为什么：</b><StudyText text={parts.why}/></p>}</>:<p><StudyText text={stripNumber(line)}/></p>}</div>;})}</div></section>}
     {review&&<section className="study-section"><h2>复习计划</h2><StudyTable columns={['时间点','任务']} rows={parseReview(review.text).map(item=>[item.stage?`${item.stage}${item.minutes?`（${item.minutes} 分钟）`:''}`:'',item.task])}/></section>}
+    <Navigation item={navigation} blocks={blocks} byKey={byKey}/>
     <CoverageSection item={coverage} quality={quality} byKey={byKey}/>
     <p className="study-footnote">本页是全课层面的复习摘要，只呈现主线、总结、对比、常见混淆、复习计划与覆盖情况；逐张卡片的术语、例子、线索和自测，请到详细笔记与复习卡片中查看。</p>
   </div>;

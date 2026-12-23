@@ -69,12 +69,14 @@ async function mockExport(file, click) {
     await page.getByLabel('所属章节',{exact:true}).fill('第一章');
     await page.getByRole('button',{name:'创建课次',exact:true}).click();
     await page.getByRole('heading',{name:'第一课 · 课堂整理',exact:true}).waitFor();
+    assert.equal(await page.getByRole('button',{name:'导入资料',exact:true}).count(),1,'empty lesson has one import entry');
+    assert.equal(await page.getByRole('button',{name:'添加知识块',exact:true}).count(),1,'empty lesson has one add-block entry');
     checked('真实空库建立课程和课次');
 
     await mockImport([fixture]);
     let textarea=page.getByRole('textbox',{name:'校对文字',exact:true});
     await textarea.fill('课堂资料测试：校对后的第一段。\n校对后的第二段。');
-    await page.getByRole('button',{name:'详细笔记',exact:true}).click();
+    await page.getByRole('button',{name:'笔记',exact:true}).click();
     await waitUntil(async()=>(await current()).materials[0].segments[0].text==='课堂资料测试：校对后的第一段。\n校对后的第二段。');
     await page.getByRole('button',{name:'资料校对',exact:true}).click();
     await textarea.fill('课堂资料测试：校对后的第一段。\n关闭前自动保存的第二段。');
@@ -113,7 +115,7 @@ async function mockExport(file, click) {
     await textarea.fill('课堂资料测试：原资料修订后的文字。');
     await page.getByRole('button',{name:'校对完成',exact:true}).click();
     await waitUntil(async()=>(await current()).materials[0].segments[0].version===confirmedVersion+1);
-    await page.getByRole('button',{name:'详细笔记',exact:true}).click();
+    await page.getByRole('button',{name:'笔记',exact:true}).click();
     await page.locator('.warning').filter({hasText:'关联资料已修改'}).waitFor();
     assert(!(await page.getByRole('button',{name:'已核对，更新出处',exact:true}).isDisabled()));
     assert.equal((await current()).blocks[0].sources[0].version,confirmedVersion);
@@ -121,7 +123,7 @@ async function mockExport(file, click) {
     await page.getByRole('button',{name:'资料校对',exact:true}).click();
     await page.getByRole('button',{name:'校对完成',exact:true}).click();
     await waitUntil(async()=>(await current()).materials[0].segments[0].reviewed===1);
-    await page.getByRole('button',{name:'详细笔记',exact:true}).click();
+    await page.getByRole('button',{name:'笔记',exact:true}).click();
     await page.getByRole('button',{name:'已核对，更新出处',exact:true}).click();
     await waitUntil(async()=>(await current()).blocks[0].source_stale===0);
     await page.getByRole('button',{name:'编辑',exact:true}).click();
@@ -161,18 +163,20 @@ async function mockExport(file, click) {
     await page.screenshot({path:path.join(output,'pdf-reference.png')});
     checked('PDF 逐页提取含中文文字并进入参考页');
 
+    await page.getByRole('button',{name:'复习',exact:true}).click();
     await page.getByRole('button',{name:'课程导图',exact:true}).click();
     const cardNodes=await request('card.map',{courseId:(await current()).lesson.course_id});
     await waitUntil(async()=>(await page.locator('.react-flow__node').count())===cardNodes.nodes.length);
     await page.locator('.react-flow__node').filter({hasText:'知识点一'}).click();
     await page.getByRole('heading',{name:'知识点一 · 整理后的课堂内容（已核对）'}).waitFor();
+    await page.getByRole('button',{name:'复习',exact:true}).click();
     await page.getByRole('button',{name:'课程导图',exact:true}).click();
     await page.screenshot({path:path.join(output,'course-map.png')});
     await mockExport(path.join(output,'export.mm'),()=>page.getByRole('button',{name:'导出 FreeMind',exact:true}).click());
     assert(fs.readFileSync(path.join(output,'export.mm'),'utf8').startsWith('<map version="1.0.1">'));
     checked('独立课程导图跳转对应知识卡片与 FreeMind 原生导出');
 
-    await page.getByRole('button',{name:'详细笔记',exact:true}).click();
+    await page.getByRole('button',{name:'笔记',exact:true}).click();
     await mockImport([photo]);
     const materials=(await current()).materials;
     const photoId=materials.find(m=>m.kind==='image').id;
@@ -207,7 +211,7 @@ async function mockExport(file, click) {
     assert(blocked);
     checked('密钥本机加密保存、百炼配置及通信权限限制');
 
-    await page.getByRole('button',{name:'详细笔记',exact:true}).click();
+    await page.getByRole('button',{name:'笔记',exact:true}).click();
     await application.close();
     application=null;
     await open();

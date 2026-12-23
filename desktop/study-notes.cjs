@@ -751,7 +751,7 @@ function buildSummary(blocks, extras, audit, outline, fallbackIds) {
   });
   if (extras.examQuestions.length) extrasRows.push({ title: '考试型自测', text: extras.examQuestions.map((item, index) => `${index + 1}. ${item.question}\n参考答案：${item.answer}${item.points.length ? '\n得分点：' + item.points.join('；') : ''}`).join('\n\n'), sourceIds: extras.examQuestions.flatMap(item => item.sourceIds).slice(0, 8) });
   if (extras.reviewPlan.length) extrasRows.push({ title: '复习计划', text: extras.reviewPlan.map(item => `${item.stage}（${item.minutes} 分钟）：${item.task}`).join('\n'), sourceIds: ids });
-  const omitted = (outline.omissions || []).map(item => item.reason).filter(Boolean);
+  const omitted = (audit.omissions || []).map(item => item.reason).filter(Boolean);
   const coverageText = [
     `覆盖：${audit.coveredSegments}/${audit.totalSegments} 段（${(audit.rate * 100).toFixed(1)}%）。`,
     omitted.length ? `明确省略：${omitted.join('、')}。` : '',
@@ -769,8 +769,8 @@ function structureReport(blocks) {
   }
 }
 
-function coverageText(audit, outline) {
-  const omitted = (outline.omissions || []).map(item => item.reason).filter(Boolean);
+function coverageText(audit) {
+  const omitted = (audit.omissions || []).map(item => item.reason).filter(Boolean);
   return [
     `覆盖：${audit.coveredSegments}/${audit.totalSegments} 段（${(audit.rate * 100).toFixed(1)}%）`,
     omitted.length ? `明确省略：${omitted.join('、')}` : '',
@@ -794,7 +794,7 @@ function sectionHeadings(block) {
   }
   // The critic, term guard and short-card merge only edit text, so sections can
   // lag behind. A heading already present in the saved text is authoritative.
-  for (const line of String(block && block.text || '').split(/\r?\n/)) {
+  for (const line of [block.text, block.expandedDetails].join('\n').split(/\r?\n/)) {
     const match = /^##\s+(.+?)\s*$/.exec(line);
     if (match) headings.add(match[1].trim());
   }
@@ -814,9 +814,7 @@ function applyCoverageMerge(blocks, raw, { allowed, unitIds, lectureIds }) {
     // which would resurrect a table or sentence the critic removed. The merge
     // may not exceed the writer contract's five-section budget.
     const room = Math.max(0, STUDY.limits.maxSections - currentSections.length);
-    const sections = normalizeSections(update)
-      .filter(section => !existing.has(section.heading))
-      .slice(0, room);
+    const sections = normalizeSections(update).filter(section => !existing.has(section.heading));
     if (!sections.length) continue;
     const source = coverage.normalizeSourceIds(update, {
       allowedSourceIds: allowed,
@@ -825,10 +823,15 @@ function applyCoverageMerge(blocks, raw, { allowed, unitIds, lectureIds }) {
       fallbackIds: [],
     });
     if (!source.sourceIds.length) continue;
-    const appended = serializeSections(sections);
-    if (!appended) continue;
-    block.text = [String(block.text || '').trim(), appended].filter(Boolean).join('\n\n');
-    block.sections = [...currentSections, ...sections];
+    const visible = sections.slice(0, room);
+    const appended = serializeSections(visible);
+    const overflow = serializeSections(sections.slice(room));
+    if (!appended && !overflow) continue;
+    if (appended) block.text = [String(block.text || '').trim(), appended].filter(Boolean).join('\n\n');
+    // Multiple updates can target the same card. Preserve the actual content,
+    // not just its source IDs, even when an earlier update took the last slot.
+    if (overflow) block.expandedDetails = [block.expandedDetails, overflow].filter(Boolean).join('\n\n');
+    block.sections = [...currentSections, ...visible];
     block.sourceIds = [...new Set([...(block.sourceIds || []), ...source.sourceIds])];
     for (const term of Array.isArray(update.terms) ? update.terms : []) {
       if ((block.terms || []).length >= STUDY.limits.maxTerms) break;
@@ -860,7 +863,7 @@ async function run({ quote, call, common = '', onCandidate = () => {} }) {
   if (!outline.notes.length) {
     // Deterministic fallback: one note per coverage unit, capped at maxNotes.
     const fallback = {
-      notes: units.slice(0, STUDY.limits.maxNotes).map((unit, index) => ({
+      notes: units.map((unit, index) => ({
         key: 'n' + (index + 1),
         title: unit.label === coverage.SUPPLEMENT ? '课堂补充 ' + (index + 1) : unit.label,
         objective: '覆盖本段课堂内容',
@@ -1004,6 +1007,8 @@ async function run({ quote, call, common = '', onCandidate = () => {} }) {
   const doubt = doubtResolver.resolve({ blocks, evidence: snap.evidence || [], glossary });
   blocks = doubt.blocks;
   if (!blocks.length) throw new Error('P5.2 疑点清理后没有可用笔记');
+  audit = coverage.coverageAudit(blocks, units, outline.omissions, lectureIds);
+  if (repairReport) repairReport.remaining = audit.unassigned.length;
 
   let detailCounts = { terms: 0, example: 0, confusion: 0, cues: 0, questions: 0, links: 0 };
   for (const block of blocks) {
@@ -1085,7 +1090,7 @@ async function run({ quote, call, common = '', onCandidate = () => {} }) {
     targetNotes: { min: STUDY.limits.minNotes, max: STUDY.limits.maxNotes },
     coverage: {
       ...audit,
-      text: coverageText(audit, outline),
+      text: coverageText(audit),
       rejectedOmissions: outline.rejectedOmissions || [],
       repair: repairReport,
     },

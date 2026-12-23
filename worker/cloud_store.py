@@ -224,20 +224,28 @@ def snapshot(store, p):
         raise ValueError('云端处理类型无效')
     if action == 'test':
         return {'action': action, 'target': 'connection', 'evidence': [], 'blocks': []}
+    if action in {'audio','proofread'}:
+        selected=p.get('referenceIds')
+        def course_name(lesson_id):
+            lesson=store.exists('lessons',lesson_id)
+            return store.exists('courses',lesson['course_id'])['name']
+        def selected_materials(lesson_id):
+            return [m for m in store.lesson(lesson_id)['materials'] if selected is None or m['id'] in selected]
     if action in {'organize','proofread'}:
         material = store.exists('materials', p['materialId'])
         spans = store.rows('SELECT id,version,text,reviewed,page FROM segments WHERE material_id=? AND active=1 ORDER BY position,id', (material['id'],))
         if not any(organizable(span) for span in spans):
             raise ValueError('请先提取文字、识别图片或采用录音转写草稿，再进行分点整理')
-        references,unavailable=store.pipeline_store.references(store,material) if action=='proofread' else ([],[])
+        references,unavailable=store.pipeline_store.references(store,material,selected) if action=='proofread' else ([],[])
         markers=review_store.recording_markers.timeline(store,material)
         for span in spans:
             span['text']=review_store.source_view(store,store.exists('segments',span['id']))
             span['recordingMarkers']=review_store.recording_markers.hints(store,material,store.exists('segments',span['id']),markers)
         return {'action': action, 'target': material['lesson_id'], 'materialId': material['id'], 'name': material['name'],
                 'materialSegments': spans, 'evidence': [], 'blocks': [], 'automatic':bool(p.get('automatic')),
-                'referenceEvidence':references,'referenceUnavailable':unavailable,'referencePending':reference_pending(store,store.lesson(material['lesson_id'])['materials']),
-                'handsFree':bool(p.get('handsFree')),'recordingTimeline':markers,'sourceViewVersion':1}
+                'referenceEvidence':references,'referenceUnavailable':unavailable,'referencePending':reference_pending(store,selected_materials(material['lesson_id'])) if action=='proofread' else [],
+                'handsFree':bool(p.get('handsFree')),'recordingTimeline':markers,'sourceViewVersion':1,
+                **({'termCourse':course_name(material['lesson_id'])} if action=='proofread' else {})}
     if action in {'image', 'audio'}:
         material = store.exists('materials', p['materialId'])
         if action=='image' and material['kind']=='pdf':
@@ -267,7 +275,12 @@ def snapshot(store, p):
         if recording['kind'] != action:
             raise ValueError('资料类型不匹配')
         asset = store.asset(recording['id'])
+        terms={}
+        if action=='audio' and not p.get('estimateOnly'):
+            refs,_=store.pipeline_store.references(store,material,selected,terms_only=True)
+            terms=dict(termCourse=course_name(material['lesson_id']),termReferences=refs,referencePending=reference_pending(store,selected_materials(material['lesson_id'])))
         return {'action': action, 'target': material['lesson_id'], 'materialId': material['id'],
+                **terms,
                 'audioId':recording['id'] if action=='audio' else None,
                 'name': material['name'], 'path': asset['path'],
                 'materialSegments': store.rows('SELECT id,version,text,reviewed FROM segments WHERE material_id=? AND active=1 ORDER BY position,id', (material['id'],)),
@@ -954,6 +967,11 @@ def dispatch(store, method, p):
         with store.db:
             store.db.execute('DELETE FROM cloud_jobs WHERE id=?', (item['id'],))
             if snap.get('notesTaskId'):
+                # A cancelled manual preview has no dispatched work. Do not
+                # recover it on restart or reuse its obsolete source snapshot.
+                store.db.execute("DELETE FROM lesson_notes_pipeline WHERE job_id=? AND state='preview'", (item['id'],))
+                store.db.execute("DELETE FROM notes_tasks WHERE id=? AND state='quoted' AND automatic=0 AND job_id=? AND NOT EXISTS (SELECT 1 FROM notes_receipts WHERE task_id=notes_tasks.id)",
+                                 (snap['notesTaskId'],item['id']))
                 store.db.execute("UPDATE notes_tasks SET state='preparing',job_id=NULL WHERE id=? AND state='quoted' AND job_id=?",
                                  (snap['notesTaskId'],item['id']))
         return True

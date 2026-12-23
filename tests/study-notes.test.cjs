@@ -660,6 +660,22 @@ test('a long core is clamped once and critic edits still apply', () => {
   assert.ok(edited.text.includes('课堂定义内容已修正。'));
 });
 
+test('a second update to the same full card keeps the closing review and its sources', () => {
+  const block = blockFor({key:'n1', title:'结构', allowedSourceIds:['L1']});
+  block.sections.push({heading:'对照', kind:'paragraph', items:['对照实验。']});
+  block.text = study.serializeNote(block);
+  const updates = [
+    {key:'n1', sourceIds:['L2'], sections:['结构','功能'].map(heading=>({heading,kind:'paragraph',items:['知识点。']}))},
+    {key:'n1', sourceIds:['L3'], sections:[{heading:'课程回顾',kind:'bullets',items:['信号转导与细胞活动的关系。']}]},
+  ];
+  const options = {allowed:new Set(['L2','L3']), unitIds:new Map(), lectureIds:new Set(['L1','L2','L3'])};
+  study.applyCoverageMerge([block], {updates}, options);
+  assert.equal(block.sections.length, 5);
+  assert.ok(block.expandedDetails?.includes('信号转导与细胞活动的关系。'));
+  assert.deepEqual(block.sourceIds,['L1','L2','L3']);
+  assert.deepEqual(study.applyCoverageMerge([block], {updates}, options), []);
+});
+
 test('coverage merge respects the five-section and six-term caps', () => {
   const block = {
     key: 'n1', title: '合并卡', core: '核心结论。',
