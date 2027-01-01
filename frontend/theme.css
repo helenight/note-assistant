@@ -407,7 +407,7 @@ button:active:not(:disabled), .react-flow__controls-button:active { box-shadow: 
   *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
 
-.brand-icon img { width: 40px; height: 40px; display: block; }
+.brand-icon img { width: 100%; height: 100%; display: block; }
 .proofread-launch{margin:0 10px 16px 0}
 .proofread-batch,.audio-link,.transcript-player{margin:12px 0 18px;padding:16px 20px;border-radius:16px;background:var(--surface);box-shadow:var(--small-raised)}
 .proofread-batch{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
@@ -713,6 +713,11 @@ table th { background: var(--pale); }
 .card-main { grid-column: 2; grid-row: 1; min-width: 0; }
 .card-page-thumb { margin: 0; padding: 0; }
 .card-page-thumb figcaption { margin-top: 4px; font-size: 11px; color: var(--muted); text-align: center; }
+.card-page-thumb figcaption span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; line-height: 1.45; }
+@media (min-width: 1101px) {
+  .knowledge-block.has-pages { overflow: clip; }
+  .knowledge-block.has-pages .card-page-thumbs { position: sticky; top: 12px; align-self: start; max-height: calc(100vh - 180px); overflow-y: auto; }
+}
 .thumb-open { display: block; width: 100%; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #fff; }
 .thumb-open img { display: block; width: 100%; height: auto; }
 .thumb-open span { display: block; padding: 3px; font-size: 10px; color: var(--muted); background: var(--paper); }
@@ -725,8 +730,10 @@ table th { background: var(--pale); }
 }
 
 /* Virtualised proofreading list: only visible rows are mounted. */
-.slide-bulk-list { max-height: calc(100vh - 330px); min-height: 420px; overflow: auto; padding-right: 6px; overscroll-behavior: contain; }
-@media (max-width: 900px) { .slide-bulk-list { max-height: calc(100vh - 260px); min-height: 360px; } }
+.slide-bulk-list { padding-right: 6px; overflow-anchor:none; }
+.slide-bulk-list .slide-edit textarea, .review-editor textarea {
+  field-sizing:content; max-height:none; overflow-y:hidden; resize:none;
+}
 
 /* Local full-text search */
 .search-modal { width: min(760px, 94vw); }

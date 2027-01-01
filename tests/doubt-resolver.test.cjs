@@ -5,6 +5,10 @@ const evidence=[
  {id:'P1',role:'reference',kind:'pdf',text:'PD-1是免疫检查点分子，FoxP3是Treg转录因子。'}
 ];
 function card(text,extra={}){return {key:'s1',title:'测试',text,sourceIds:['L1'],...extra};}
+test('source-comparison asides never become claims or break table cells',()=>{
+ const text='| 甲 | 阻抑聚合；课件正文称无影响，课堂称促进（待确认） | 乙 |\n尚未发现（教材转写有误，拼写待确认）。';
+ assert.equal(resolver.stripInline(text),'| 甲 | 阻抑聚合 | 乙 |\n尚未发现。');
+});
 test('a number the teacher said is kept and the inline doubt is removed',()=>{
  const result=resolver.resolve({blocks:[card('CD4/CD8比值约为10.96（数值待确认）。')],evidence});
  assert.equal(result.blocks.length,1);

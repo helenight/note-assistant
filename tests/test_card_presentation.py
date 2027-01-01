@@ -30,6 +30,22 @@ class CardPresentationTests(unittest.TestCase):
             'links': [], 'doubts': [], 'evidenceQuotes': [], 'expandedDetails': '',
         }
 
+    def test_editorial_notes_stay_out_of_reading_and_review(self):
+        b = self.block()
+        b.update(readingLayout=2, text='## 分布\n植物细胞中尚未发现（待确认：保留限定）。\n\n## 表格\n| 对象 | 作用 |\n| --- | --- |\n| 甲 | 阻抑聚合；课件正文称无影响，课堂称促进（待确认） |',
+                 doubts=[dict(quote='尚未发现',reason='需保留限定')],
+                 checks=[dict(kind='conflict',location='教材',lectureQuote='课堂',pageQuote='待确认')],
+                 expandedDetails='## 名称核对\n待确认\n## 课堂原句\n适当条件下。',
+                 questions=[dict(q='待确认',a='不可复习'),dict(q='作用？',a='阻抑聚合')])
+        doc = card_presentation.rich_document(self.store,b,'lesson')
+        result = json.dumps(doc,ensure_ascii=False)
+        for marker in ('待确认','需保留限定','资料分歧','课件正文称','名称核对','不可复习'):
+            self.assertNotIn(marker,result)
+        for fact in ('尚未发现','阻抑聚合','适当条件下','作用？'):
+            self.assertIn(fact,result)
+        self.assertEqual(len(b['doubts']),1)
+        self.assertEqual(len(b['checks']),1)
+
     def test_rich_document_contains_table_flow_and_direct_study_fields(self):
         doc = self.store.card_presentation.rich_document(self.store, self.block(), 'lesson')
         types = [node['type'] for node in doc['content']]

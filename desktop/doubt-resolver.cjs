@@ -61,6 +61,8 @@ function removeSentence(text, needle) {
 
 function stripInline(text) {
   return String(text || '')
+    .replace(/[；;](?:课件|教材|课堂|录音|转写)[^；;。|\n]*(?:待确认|待核验|待核实)[）)]?/g, '')
+    .replace(/[（(](?:教材转写|课件识别)[^()（）\n|]*?待确认[）)]/g, '')
     .replace(/[（(]\s*(?:数值|名称|具体细节)?待确认[：:]?[^）)]*[）)]/g, '')
     .replace(/\[待确认[^\]]*\]/g, '')
     .replace(/待确认[：:][^。；\n]*/g, '')
@@ -87,13 +89,15 @@ function sourceTexts(evidence) {
   return { lecture: lecture.join('\n'), references: references.join('\n') };
 }
 
-function resolve({ blocks = [], evidence = [], glossary = new Set() } = {}) {
+function resolve({ blocks = [], evidence = [], glossary = new Set(), evidenceItems = [] } = {}) {
   const sources = sourceTexts(evidence);
   const all = [sources.lecture, sources.references, [...glossary].join('\n')].join('\n');
   const resolutions = [];
   const kept = [];
   for (const block of blocks) {
     let text = stripInline(block.text);
+    const verified = evidenceItems.filter(i => i.key === block.key && i.located &&
+      (i.decision === 'confirm' || i.decision === 'correct')).map(i => i.after || i.quote).filter(Boolean);
     // Compare/prepend the same clamped core that serializeNote wrote.
     const core = clampCore(block.core);
     const warnings = new Set(block.termWarnings || []);
@@ -125,6 +129,24 @@ function resolve({ blocks = [], evidence = [], glossary = new Set() } = {}) {
           } else if (hasNumber(sources.references, value)) {
             resolutions.push({ blockKey: block.key, quote, kind: '数值', decision: 'reference', value });
           } else {
+            // The same number elsewhere in the lesson is not a witness.
+            // Preserve sentences overlapping a unique verified span in this block.
+            const protectedSpans = verified.filter(span => hasNumber(span, value) && text.includes(span)
+              && text.indexOf(span) === text.lastIndexOf(span));
+if (protectedSpans.length) {
+              const ranges = protectedSpans.map(span => {
+                const start = text.indexOf(span);
+                return { start, end: start + span.length };
+              });
+              let offset = 0;
+              text = text.split(/(?<=[。！？；\n])/).filter(part => {
+                const start = offset;
+                offset += part.length;
+                return ranges.some(r => start < r.end && offset > r.start) || !hasNumber(part, value);
+              }).join('');
+              resolutions.push({ blockKey: block.key, quote, kind: '数值', decision: 'verified-span', value });
+              continue;
+            }
             text = removeSentence(text, quote || value);
             resolutions.push({ blockKey: block.key, quote, kind: '数值', decision: 'removed', value });
           }

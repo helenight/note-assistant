@@ -120,6 +120,33 @@ def _append_visual_details(block,nodes):
         nodes.append(dict(type='noteDetails',attrs=dict(title=title[:180]+' · 原始识别细节'),content=[dict(type='bulletList',content=[dict(type='listItem',content=[dict(type='paragraph',content=[dict(type='text',text=f['text'])])]) for f in rows])]))
 
 
+_REVIEW_MARK = re.compile(r'待确认|待核验|待核实')
+_EDITORIAL_HEADINGS = {'待确认','待核验','待核实','资料疑点','名称核对','资料核对','资料分歧 · 不作考点'}
+
+
+def _reading_text(value):
+    """Remove generated editorial asides, not scientific qualifiers or user edits."""
+    if not value:return value
+    lines=[]
+    skip=False
+    for line in value.splitlines():
+        heading=re.match(r'^#{1,6}\s+(.+?)\s*$',line)
+        if heading:skip=heading[1].strip() in _EDITORIAL_HEADINGS
+        if skip:continue
+        if _REVIEW_MARK.search(line):
+            # A source comparison is an entire aside, not just its trailing tag.
+            line=re.sub(r'[；;](?:课件|教材|课堂|录音|转写)[^；;。|\n]*(?:待确认|待核验|待核实)[）)]?', '',line)
+            line=re.sub(r'[（(【\[]\s*(?:(?:数值|名称|具体细节)?(?:待确认|待核验|待核实)|(?:教材转写|课件识别)[^()（）\n|]*?待确认)[^）)】\]\n|]*[）)】\]]','',line)
+            # Don't turn a remaining unresolved assertion into a study fact.
+            if _REVIEW_MARK.search(line):
+                if line.lstrip().startswith('|'):
+                    line='|'.join(' — ' if _REVIEW_MARK.search(c) else c for c in line.split('|'))
+                else:
+                    line=''.join(s for s in re.split(r'(?<=[。！？])',line) if not _REVIEW_MARK.search(s))
+        lines.append(line)
+    return '\n'.join(lines)
+
+
 def rich_document(s,block,lesson_id,existing=None):
     """Compose the rich card body from the authoritative text plus structure.
 
@@ -128,7 +155,12 @@ def rich_document(s,block,lesson_id,existing=None):
     long card is never folded away as it was in the compact layout.
     """
     nd=s.cloud_store.note_document
-    doc=copy.deepcopy(existing) if existing is not None else nd.document(block.get('text',''))
+    reading=block.get('readingLayout')==2
+    body=block.get('text','')
+    core=block.get('core') or ''
+    if reading and core and body.startswith(core+'\n\n## '):
+        body=body[len(core)+2:]
+    doc=copy.deepcopy(existing) if existing is not None else nd.document(_reading_text(body))
     content=doc.setdefault('content',[])
     # The compact-layout migration must never fold a rich card, including a
     # hand-edited one that no longer carries the structural nodes.
@@ -204,43 +236,58 @@ def rich_document(s,block,lesson_id,existing=None):
     for item in block.get('terms') or []:
         if not isinstance(item,dict):continue
         term=str(item.get('term') or '').strip();meaning=str(item.get('meaning') or '').strip()
-        if term or meaning:terms.append(f'{term}：{meaning}' if term else meaning)
-    if terms:content.extend([heading('关键术语'),bullet(terms,'terms')])
+        if _REVIEW_MARK.search(term+meaning):continue
+        if reading and term:terms.append(f'{term}（{meaning}）' if meaning else term)
+        elif term or meaning:terms.append(f'{term}：{meaning}' if term else meaning)
+    if terms and reading:
+        content[:0]=[heading('专业名词'),paragraph(' ｜ '.join(terms),'terms')]
+    elif terms:content.extend([heading('关键术语'),bullet(terms,'terms')])
 
     example=block.get('example')
     example_text=str(example.get('text') or '').strip() if isinstance(example,dict) else ''
-    if example_text:content.extend([heading('例子 / 实验'),paragraph(example_text,'example')])
+    if example_text and not _REVIEW_MARK.search(example_text):content.extend([heading('例子 / 实验'),paragraph(example_text,'example')])
 
     confusion=block.get('confusion') if isinstance(block.get('confusion'),str) else ''
-    if confusion.strip():content.extend([heading('常见混淆'),paragraph(confusion.strip(),'confusion')])
+    if _REVIEW_MARK.search(confusion):confusion=''
+    if not reading and confusion.strip():content.extend([heading('常见混淆'),paragraph(confusion.strip(),'confusion')])
 
-    cues=[str(cue).strip() for cue in block.get('cues') or [] if str(cue).strip()]
-    if cues:content.append(dict(type='noteCues',attrs={'title':'回忆线索'},content=[bullet(cues)]))
+    aids=[] if reading else content
+    cues=[str(cue).strip() for cue in block.get('cues') or [] if str(cue).strip() and not _REVIEW_MARK.search(str(cue))]
+    if cues:aids.append(dict(type='noteCues',attrs={'title':'回忆线索'},content=[bullet(cues)]))
 
-    questions=[question for question in block.get('questions') or [] if isinstance(question,dict)]
+    questions=[q for q in block.get('questions') or [] if isinstance(q,dict)
+               and not _REVIEW_MARK.search(str(q.get('q'))+str(q.get('a')))]
     if questions:
-        content.append(heading('自测'))
+        aids.append(heading('自测'))
         for question in questions:
             title=str(question.get('q') or '').strip();answer=str(question.get('a') or '').strip()
-            if title or answer:content.append(dict(type='noteDetails',attrs=dict(title=title),content=[paragraph(answer)]))
+            if title or answer:aids.append(dict(type='noteDetails',attrs=dict(title=title),content=[paragraph(answer)]))
 
     links=[]
     for link in block.get('links') or []:
         if not isinstance(link,dict):continue
+        if reading and not str(link.get('reason') or '').strip():continue
         target=str(link.get('title') or link.get('to') or '').strip();reason=str(link.get('reason') or '').strip()
+        if _REVIEW_MARK.search(target+reason):continue
         item=f"{str(link.get('type') or '').strip()}：{target}"
         if reason:item+=' — '+reason
         links.append(item)
     if links:content.extend([heading('知识联系'),bullet(links,'links')])
+    if reading and confusion.strip():content.extend([heading('常见混淆'),paragraph(confusion.strip(),'confusion')])
+    if reading and aids:content.append(dict(type='noteDetails',attrs=dict(title='复习材料'),content=aids))
 
-    doubts=[]
-    for doubt in block.get('doubts') or []:
-        if not isinstance(doubt,dict):continue
-        quote=str(doubt.get('quote') or '').strip();reason=str(doubt.get('reason') or '').strip()
-        if quote:doubts.append(quote+(' — '+reason if reason else ''))
-    if doubts:content.extend([heading('待确认'),bullet(doubts,'doubts')])
+    # Keep doubts and verified source pairs on the job for provenance, never
+    # append the writer's reasoning to reading-layout cards.
+    for check in ([] if reading else block.get('checks') or []):
+        if _REVIEW_MARK.search(str(check)):continue
+        title = '资料分歧 · 不作考点' if check['kind'] == 'conflict' else '资料核对'
+        lines = [paragraph('课堂：' + check['lectureQuote']),
+                 paragraph(check['location'] + '：' + check['pageQuote'])]
+        if check.get('reason'):
+            lines.append(paragraph('核对说明：' + check['reason']))
+        content.append(dict(type='noteDetails', attrs=dict(title=title), content=lines))
 
-    expanded=block.get('expandedDetails') if isinstance(block.get('expandedDetails'),str) else ''
+    expanded=_reading_text(block.get('expandedDetails')) if isinstance(block.get('expandedDetails'),str) else ''
     if expanded.strip():
         kept=[];skip=False
         for line in expanded.splitlines():

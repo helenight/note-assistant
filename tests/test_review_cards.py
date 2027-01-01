@@ -59,6 +59,13 @@ class ReviewCardTests(unittest.TestCase):
         self.assertTrue(all(item['kind'] in {'qa', 'cloze', 'order', 'compare'} for item in items))
         self.assertTrue(all(item['prompt'] and item['answer'] for item in items))
 
+    def test_every_topic_gets_a_question_before_second_round(self):
+        ids = {self.block('膜运输机制'+str(i), '钠钾泵维持细胞膜两侧的离子梯度。', position=i) for i in range(18)}
+        self.store.dispatch('atomic.generate', {'lessonId': self.lesson['id']})
+        items = self.store.dispatch('atomic.list', {'lessonId': self.lesson['id']})
+        self.assertEqual(len(items), 25)
+        self.assertEqual({row['blockId'] for row in items}, ids)
+
     def test_again_returns_soon_and_good_schedules_later(self):
         block_id = self.block('钠钾泵的工作机制', '钠钾泵维持细胞膜两侧的离子梯度。')
         self.store.dispatch('atomic.generate', {'lessonId': self.lesson['id']})

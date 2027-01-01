@@ -200,7 +200,7 @@ def snapshot_valid(store, snapshot):
     if snapshot.get('action') not in {'notes','assignments','focus'}:
         return
     purposes={}
-    for evidence in snapshot.get('evidence', []):
+    for evidence in snapshot.get('evidence', []) + snapshot.get('referenceEvidence', []):
         if evidence.get('coursewareOnly') or evidence.get('skeleton'): continue
         span = store.exists('segments', evidence['id'])
         if span['material_id'] not in purposes:

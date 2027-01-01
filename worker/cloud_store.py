@@ -12,6 +12,28 @@ except ImportError:
     import review_store, note_document, note_receipts, note_diagnostics, card_store
 
 
+def course_term_pairs(store, course_id):
+    """Only reuse explicit bilingual headwords, never another lesson's prose."""
+    pairs = {}
+    rows = store.db.execute("""SELECT b.content FROM blocks b JOIN lessons l ON l.id=b.lesson_id
+        WHERE l.course_id=? AND b.source_stale=0 AND b.kind!='待确认'
+        AND b.id NOT IN (SELECT id FROM deleted_records WHERE table_name='blocks')
+        AND l.id NOT IN (SELECT id FROM deleted_records WHERE table_name='lessons')
+        AND b.content LIKE '%"terms"%' ORDER BY b.rowid DESC""", (course_id,))
+    for row in rows:
+        for node in json.loads(row[0]).get('content', []):
+            if (node.get('attrs') or {}).get('field') != 'terms' or node.get('type') != 'paragraph':
+                continue
+            for part in store.document_text(node).split('｜'):
+                match = re.fullmatch(r'([^（）\n|]{2,32})（([^（）\n|]{1,70})）', part.strip())
+                if not match or not re.search('[一-龥]', match[1]):
+                    continue
+                for term in re.split('[,，、]', match[2]):
+                    if re.fullmatch(r'[A-Za-zα-ωΑ-Ω][A-Za-zα-ωΑ-Ω0-9₀-₉ /+‐–-]{0,64}', term.strip()):
+                        pairs[(match[1],term.strip())] = dict(zh=match[1],term=term.strip())
+    return list(pairs.values())[:4000]
+
+
 def month_key():
     return datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m')
 
@@ -150,6 +172,14 @@ def progress(store, job_id, stage, message, stamp, remote_status=None, **counts)
 
 
 def check_snapshot(store, snapshot):
+    if snapshot.get('reviewClip'):
+        try:from . import review_assist
+        except ImportError:import review_assist
+        if review_assist.clip_range(store,snapshot,snapshot['reviewClip']['segmentId'])!=snapshot['reviewClip']:raise ValueError('片段时间或绑定录音已变化，请重新预览')
+    if snapshot.get('assistVersion'):
+        try:from . import review_assist
+        except ImportError:import review_assist
+        review_assist.check(store,snapshot)
     store.material_roles.snapshot_valid(store,snapshot)
     for witness in snapshot.get('recordingWitnesses',[]):
         store.exists('materials',witness['audioId'])
@@ -224,20 +254,34 @@ def snapshot(store, p):
         raise ValueError('云端处理类型无效')
     if action == 'test':
         return {'action': action, 'target': 'connection', 'evidence': [], 'blocks': []}
+    if action in {'audio','proofread'}:
+        selected=p.get('referenceIds')
+        def course_name(lesson_id):
+            lesson=store.exists('lessons',lesson_id)
+            return store.exists('courses',lesson['course_id'])['name']
+        def selected_materials(lesson_id):
+            return [m for m in store.lesson(lesson_id)['materials'] if selected is None or m['id'] in selected]
     if action in {'organize','proofread'}:
         material = store.exists('materials', p['materialId'])
         spans = store.rows('SELECT id,version,text,reviewed,page FROM segments WHERE material_id=? AND active=1 ORDER BY position,id', (material['id'],))
         if not any(organizable(span) for span in spans):
             raise ValueError('请先提取文字、识别图片或采用录音转写草稿，再进行分点整理')
-        references,unavailable=store.pipeline_store.references(store,material) if action=='proofread' else ([],[])
+        references,unavailable=store.pipeline_store.references(store,material,selected) if action=='proofread' else ([],[])
         markers=review_store.recording_markers.timeline(store,material)
         for span in spans:
             span['text']=review_store.source_view(store,store.exists('segments',span['id']))
             span['recordingMarkers']=review_store.recording_markers.hints(store,material,store.exists('segments',span['id']),markers)
-        return {'action': action, 'target': material['lesson_id'], 'materialId': material['id'], 'name': material['name'],
+        result={'action': action, 'target': material['lesson_id'], 'materialId': material['id'], 'name': material['name'],
                 'materialSegments': spans, 'evidence': [], 'blocks': [], 'automatic':bool(p.get('automatic')),
-                'referenceEvidence':references,'referenceUnavailable':unavailable,'referencePending':reference_pending(store,store.lesson(material['lesson_id'])['materials']),
-                'handsFree':bool(p.get('handsFree')),'recordingTimeline':markers,'sourceViewVersion':1}
+                'referenceEvidence':references,'referenceUnavailable':unavailable,'referencePending':reference_pending(store,selected_materials(material['lesson_id'])) if action=='proofread' else [],
+                'handsFree':bool(p.get('handsFree')),'recordingTimeline':markers,'sourceViewVersion':1,
+                **({'termCourse':course_name(material['lesson_id'])} if action=='proofread' else {})}
+        if action=='proofread' and p.get('assist'):
+            try:from . import review_assist
+            except ImportError:import review_assist
+            return review_assist.snapshot(store,result,independent=p.get('independentReview') is True,
+                                          reduce_only=p.get('reduceOnly') is True)
+        return result
     if action in {'image', 'audio'}:
         material = store.exists('materials', p['materialId'])
         if action=='image' and material['kind']=='pdf':
@@ -267,11 +311,21 @@ def snapshot(store, p):
         if recording['kind'] != action:
             raise ValueError('资料类型不匹配')
         asset = store.asset(recording['id'])
-        return {'action': action, 'target': material['lesson_id'], 'materialId': material['id'],
+        terms={}
+        if action=='audio' and not p.get('estimateOnly'):
+            refs,_=store.pipeline_store.references(store,material,selected,terms_only=True)
+            terms=dict(termCourse=course_name(material['lesson_id']),termReferences=refs,referencePending=reference_pending(store,selected_materials(material['lesson_id'])))
+        result={'action': action, 'target': material['lesson_id'], 'materialId': material['id'],
+                **terms,
                 'audioId':recording['id'] if action=='audio' else None,
                 'name': material['name'], 'path': asset['path'],
                 'materialSegments': store.rows('SELECT id,version,text,reviewed FROM segments WHERE material_id=? AND active=1 ORDER BY position,id', (material['id'],)),
                 'evidence': [], 'blocks': []}
+        if action=='audio' and p.get('reviewSegmentId'):
+            try:from . import review_assist
+            except ImportError:import review_assist
+            result['reviewClip']=review_assist.clip_range(store,result,p['reviewSegmentId'])
+        return result
     if action == 'grade':
         quiz = job(store, p['quizId'])
         if quiz['action'] != 'quiz' or not quiz['adopted']:
@@ -319,6 +373,8 @@ def snapshot(store, p):
             raise ValueError('本课复习包正在生成，请稍候')
     evidence, blocks, pending_count, timelines = [], [], 0, {}
     focus_cards = []
+    note_references = []
+    reference_chars = 0
     FOCUS_CARD_LIMIT, FOCUS_CARD_TEXT, FOCUS_CARD_TOTAL = 40, 3000, 50000
     seen_hashes = {}
     for lesson in lessons:
@@ -348,14 +404,37 @@ def snapshot(store, p):
             if action in {'focus','assignments'} and purpose['role']!='lecture':continue
             if action=='focus' and material['kind']!='audio' and not linked:continue
             if action in {'notes','focus','assignments'} and material['kind']=='audio' and store.db.execute('SELECT 1 FROM material_audio WHERE audio_id=?',(material['id'],)).fetchone():continue
-            pending_count += sum(not s['reviewed'] for s in material['segments'])
+            # Only explicitly assigned, recognized pages may supplement a
+            # confirmed lecture. Never send an unconfirmed edit as OCR.
+            recognized = set()
+            if (action == 'notes' and purpose.get('choice') in {'courseware', 'textbook'}
+                    and material['kind'] in {'pdf', 'slides'}
+                    and any(use.get(k) for k in ('terms','figures','tables'))):
+                table = 'pdf_pages' if material['kind'] == 'pdf' else 'slide_pages'
+                recognized = {r[0] for r in store.db.execute(
+                    f'SELECT s.id FROM segments s JOIN {table} p ON p.segment_id=s.id '
+                    'WHERE s.material_id=? AND s.active=1 AND p.recognized=1 AND s.text=s.original',
+                    (material['id'],))}
             if not material['segments'] and material['kind'] == 'audio':
                 pending_count += 1
             material_review=review_store.listing(store,material['id'])
             review_spans={s['segmentId']:s for s in (material_review or {}).get('segments',[]) if not s['textStale']}
             for segment in material['segments']:
                 if not segment_in_scope(segment, purpose): continue
-                if segment['reviewed'] and segment['text'].strip():
+                if not segment['reviewed']:
+                    if (segment['id'] in recognized and segment['text'].strip()
+                            and reference_chars + len(segment['text']) <= 1200000):
+                        note_references.append(dict(
+                            id=segment['id'], materialId=material['id'], version=segment['version'],
+                            reviewed=False, basis='text', text=segment['text'], kind=material['kind'],
+                            role=purpose['role'], roleVersion=purpose['scopeVersion'], usage=use,
+                            contentAuthority=purpose['contentAuthority'],
+                            location=material['name']+' / '+segment['page']))
+                        reference_chars += len(segment['text'])
+                    else:
+                        pending_count += 1
+                    continue
+                if segment['text'].strip():
                     # Exclude unresolved source passages from all test questions.
                     source_text=review_store.source_view(store,store.exists('segments',segment['id']));uncertainties=[]
                     span=review_spans.get(segment['id'])
@@ -388,7 +467,18 @@ def snapshot(store, p):
                     if markers:evidence[-1]['recordingMarkers']=review_store.recording_markers.hints(store,material,store.exists('segments',segment['id']),markers)
         for block in ([] if action in {'assignments','focus'} else data['blocks']):
             if block['sources'] and not block['source_stale'] and block['kind'] != '待确认':
-                from_text = store.document_text(block['content'])
+                doc = block['content']
+                if action in {'review_pack', 'quiz', 'summary', 'map'}:
+                    # Supplemental OCR and conflict notices are not exam facts.
+                    nodes=doc.get('content', [])
+                    def review_node(i,n):
+                        attrs=n.get('attrs') or {}
+                        if attrs.get('field')=='doubts':return False
+                        if n.get('type')=='heading' and i+1<len(nodes) and (nodes[i+1].get('attrs') or {}).get('field')=='doubts':
+                            return False
+                        return not (n.get('type')=='noteDetails' and attrs.get('title') in ('资料核对','资料分歧 · 不作考点'))
+                    doc = {**doc, 'content': [n for i,n in enumerate(nodes) if review_node(i,n)]}
+                from_text = store.document_text(doc)
                 blocks.append({'id': block['id'], 'version': block['version'], 'title': block['title'], 'text': from_text,
                                'sourceIds': [x['segmentId'] for x in block['sources']], 'chapter': lesson['chapter']})
         if action=='focus':
@@ -416,6 +506,8 @@ def snapshot(store, p):
     if action in {'notes','proofread'}:
         result['referencePending']=[item for lesson in lessons for item in reference_pending(store,store.lesson(lesson['id'])['materials'])]
     if action=='notes':
+        result['referenceEvidence'] = note_references
+        result['courseTermPairs'] = course_term_pairs(store,course['id'])
         result['cardReadabilityVersion']=1
         result['richCardVersion']=1
         result['cardLengthVersion']=1
@@ -452,7 +544,7 @@ def snapshot(store, p):
             # The newest completed ASR is a separate, immutable witness. It
             # never overwrites the Word text or pretends to be aligned to it.
             rows=store.rows("SELECT * FROM cloud_jobs WHERE action='audio' AND status='completed' AND result IS NOT NULL ORDER BY created DESC,rowid DESC")
-            item=next((r for r in rows if json.loads(r['snapshot']).get('audioId')==audio_id),None)
+            item=next((r for r in rows if json.loads(r['snapshot']).get('audioId')==audio_id and not json.loads(r['snapshot']).get('reviewClip')),None)
             if item:
                 spans=json.loads(item['result']).get('segments',[])
                 result['recordingWitnesses'].append(dict(audioId=audio_id,jobId=item['id'],segments=[{k:s[k] for k in ('text','start','end') if k in s} for s in spans],basis='同一关联录音的独立自动转写；不代表与Word逐句对齐'))
@@ -799,6 +891,10 @@ def validate_result(snap, result):
         if not isinstance(values, list) or not values or not all(isinstance(x, str) for x in values) or not set(values).issubset(ids):
             raise ValueError('云端结果引用了无效出处，结果未采用')
     if action == 'proofread':
+        if snap.get('assistVersion'):
+            try:from . import review_assist
+            except ImportError:import review_assist
+            return review_assist.assess(snap,result)
         result=review_store.normalize_evidence(snap,result)
         review_store.validate(snap,result)
         return result
@@ -848,10 +944,29 @@ def validate_result(snap, result):
                     raise ValueError('知识点分类无效')
                 if field == 'blocks': item['priority']=card_store.normalize_priority(item.get('priority'))
         if action=='notes' and snap.get('automaticNotes'):
+            check_pages = {e['id']:e for e in snap['evidence'] + snap.get('referenceEvidence', [])
+                           if e.get('role') != 'lecture' and e.get('contentAuthority') in ('courseware','textbook')}
             # The writer saw a lossless clean of the same confirmed spans; accept
             # a verbatim quote from either the raw text or the cleaned copy.
             sources={e['id']:(str(e.get('text') or ''),str(e.get('cleanText') or e.get('text') or '')) for e in snap['evidence']};uncertain=set()
             for block in result['blocks']:
+                checked = []
+                for check in block.get('checks') or []:
+                    if not isinstance(check,dict):continue
+                    page = check_pages.get(check.get('pageId'))
+                    sid = check.get('sourceId')
+                    kind = check.get('kind')
+                    if not page or sid not in block['sourceIds'] or sid not in sources:continue
+                    if kind not in ('figure','term','table','conflict'):continue
+                    use = {'figure':'figures','table':'tables','term':'terms'}.get(kind)
+                    if use and not page.get('usage',{}).get(use):continue
+                    a,b = check.get('lectureQuote'),check.get('pageQuote')
+                    if not all(isinstance(t,str) and 4 <= len(t.strip()) and len(t) <= 160 for t in (a,b)):continue
+                    if not any(a in t for t in sources[sid]) or b not in page['text']:continue
+                    checked.append(dict(kind=kind, pageId=page['id'], location=page['location'], sourceId=sid,
+                                        lectureQuote=a,pageQuote=b,reason=str(check.get('reason') or '')[:200]))
+                    if len(checked) == 3:break
+                if 'checks' in block:block['checks'] = checked
                 quotes=block.get('evidenceQuotes')
                 verified=[q for q in quotes if isinstance(q,dict) and q.get('sourceId') in block['sourceIds'] and isinstance(q.get('quote'),str) and q['quote'].strip() and len(q['quote'])<=160 and (q['quote'] in sources[q['sourceId']][0] or q['quote'] in sources[q['sourceId']][1])] if isinstance(quotes,list) else []
                 block['evidenceQuotes']=verified
@@ -954,6 +1069,11 @@ def dispatch(store, method, p):
         with store.db:
             store.db.execute('DELETE FROM cloud_jobs WHERE id=?', (item['id'],))
             if snap.get('notesTaskId'):
+                # A cancelled manual preview has no dispatched work. Do not
+                # recover it on restart or reuse its obsolete source snapshot.
+                store.db.execute("DELETE FROM lesson_notes_pipeline WHERE job_id=? AND state='preview'", (item['id'],))
+                store.db.execute("DELETE FROM notes_tasks WHERE id=? AND state='quoted' AND automatic=0 AND job_id=? AND NOT EXISTS (SELECT 1 FROM notes_receipts WHERE task_id=notes_tasks.id)",
+                                 (snap['notesTaskId'],item['id']))
                 store.db.execute("UPDATE notes_tasks SET state='preparing',job_id=NULL WHERE id=? AND state='quoted' AND job_id=?",
                                  (snap['notesTaskId'],item['id']))
         return True
@@ -1184,6 +1304,8 @@ def public_job(store, job_id, light=False):
     row['canResume'] = row['action'] == 'audio' and bool(row['task_id']) and row['status'] in {'paused', 'unknown', 'failed'}
     snap = json.loads(row.pop('snapshot'))
     row.pop('task_id');row.pop('material_id', None);row.pop('notes_task_id', None)
+    if snap.get('reviewClip'):row['reviewClip']=snap['reviewClip']
+    if snap.get('assistVersion'):row['assistVersion']=snap['assistVersion']
     row['result'] = note_diagnostics.expand(json.loads(row['result'])) if row['result'] else None
     # A blocked candidate is readable, but never an adoptable completed result.
     if row['action']=='notes' and row['result'] is None:
@@ -1255,7 +1377,11 @@ def adopt(store, job_id):
     action = item['action']
     with store.db:
         if action == 'proofread':
-            review_store.adopt(store,item,snap,result)
+            if snap.get('assistVersion'):
+                try:from . import review_assist
+                except ImportError:import review_assist
+                review_assist.apply(store,item,snap,result)
+            else:review_store.adopt(store,item,snap,result)
         elif action == 'organize':
             changed = set()
             originals = {span['id']: span for span in snap['materialSegments']}
@@ -1282,6 +1408,9 @@ def adopt(store, job_id):
                 store.evidence_store.save_page(store,snap['materialId'],raw['position'],span['text'],page_value,item['id'])
             review_store.invalidate(store,[span['segmentId'] for span in result['segments']])
             store.db.execute("UPDATE materials SET status='review',error=NULL WHERE id=?",(snap['materialId'],))
+        elif action=='audio' and snap.get('reviewClip'):
+            clip=snap['reviewClip']
+            store.db.execute('INSERT INTO review_audio_evidence VALUES(?,?,?,?,?,?,?)',(item['id'],clip['segmentId'],clip['version'],snap['audioId'],clip['start'],clip['end'],' '.join(x['text'] for x in result['segments'])))
         elif action in {'image', 'audio'}:
             old_ids = [x['id'] for x in snap['materialSegments']]
             store.db.execute('UPDATE segments SET active=0,reviewed=0 WHERE material_id=?', (snap['materialId'],))

@@ -417,7 +417,7 @@ class Store:
             if linked:
                 for job in audio_jobs:
                     try:
-                        if json.loads(job['snapshot']).get('audioId')!=linked['audio_id']: continue
+                        if json.loads(job['snapshot']).get('reviewClip') or json.loads(job['snapshot']).get('audioId')!=linked['audio_id']: continue
                         spans=json.loads(job['result']).get('segments',[])
                     except (TypeError,ValueError): continue
                     asr_text='\n'.join(span.get('text') or '' for span in spans)

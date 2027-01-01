@@ -73,6 +73,9 @@ function filterDetails(block, evidenceValue, glossary = new Set()) {
   for (const item of Array.isArray(block.terms) ? block.terms : []) {
     const term = String(item && item.term || '').trim();
     const meaning = String(item && item.meaning || '').trim();
+    // The compact index has already been checked against the lecture and
+    // selected pages. A missing translation is not a missing definition.
+    if (block.readingLayout === 2 && term) { terms.push({term, meaning}); continue; }
     if (!term || !meaning) continue;
     if (unsupported(term + '\n' + meaning, evidence, glossary).length) removed.terms.push(term);
     else terms.push({ term, meaning });
@@ -87,7 +90,7 @@ function filterDetails(block, evidenceValue, glossary = new Set()) {
 
   if (typeof block.confusion === 'string' && block.confusion.trim()) {
     const result = cleanText(block.confusion, evidence, glossary);
-    block.confusion = result.text || '';
+    block.confusion = block.readingLayout === 2 && result.removed.length ? '' : result.text || '';
     removed.confusion.push(...result.removed);
   }
 

@@ -74,14 +74,19 @@ def notes_next(store, lesson_id=None):
     return None
 
 
-def references(store, material):
+def references(store, material, reference_ids=None, *, terms_only=False):
     result=[];unavailable=[];size=0
     for other in store.rows("SELECT * FROM materials WHERE lesson_id=? AND id<>? AND id NOT IN (SELECT id FROM deleted_records WHERE table_name='materials') ORDER BY created,rowid",(material['lesson_id'],material['id'])):
         if other['kind']=='audio': continue
-        role=store.material_roles.purpose(store,other)['role']
+        if reference_ids is not None and other['id'] not in reference_ids:continue
+        purpose=store.material_roles.purpose(store,other)
+        role=purpose['role']
+        if role=='ignore':continue
+        if terms_only and (not purpose['use']['terms'] or other['kind'] not in {'pdf','slides','image','text'}):continue
         spans=store.rows('SELECT * FROM segments WHERE material_id=? AND active=1 ORDER BY position,id',(other['id'],))
         found=False
         for span in spans:
+            if not store.cloud_store.segment_in_scope(span,purpose):continue
             # Unchecked references use immutable extraction; later automatic edits
             # cannot invalidate another queued document's source anchors.
             mode=store.db.execute('SELECT mode FROM segment_review_mode WHERE segment_id=?',(span['id'],)).fetchone()
@@ -97,6 +102,7 @@ def references(store, material):
             if size+len(text)>1200000:
                 unavailable.append(other['name']+'（超出检索范围）');continue
             result.append(dict(id=span['id'],materialId=other['id'],version=span['version'],reviewed=human,sourceReviewed=bool(span['reviewed']),basis=basis,text=text,sourceViewVersion=1,location=other['name']+' / '+span['page'],kind=other['kind'],role=role))
+            if not purpose['use']['terms']:result[-1]['useTerms']=False
             size+=len(text)
         if not found: unavailable.append(other['name']+'（尚无识别文字）')
     return result,list(dict.fromkeys(unavailable))
@@ -147,7 +153,57 @@ def protected_math_change(before, after):
     return signed_terms(normalized[0])!=signed_terms(normalized[1]) or existing_scripts(before)!=existing_scripts(after)
 
 
+_STANDARD_TERMS = set('ATP ADP AMP GTP GDP GMP cGMP cAMP DNA RNA mRNA tRNA rRNA miRNA siRNA NAD NADH NADP NADPH FAD GPCR PCR EGFR MAPK PI3K actin tubulin myosin'.split())
+_WIDTH = str.maketrans({chr(ord(c)+0xfee0):c for c in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'})
+
+
+def lesson_spellings(snap):
+    # Evidence must agree across distinct course pages. Mixed gene/protein
+    # nomenclature is only evidence for an explicit protein context.
+    variants = {}
+    for ref in snap.get('referenceEvidence',[]):
+        if ref.get('useTerms') is False or ref.get('role') in ('ignore','lecture'):
+            continue
+        for m in re.finditer(r'(?<![A-Za-z0-9_])(ras|raf|smo|smad|akt|ptc|rtk|pkb|mek|erk)(?![A-Za-z0-9_])(?:\s*(蛋白|激酶|受体|通路))?',ref['text'],re.I):
+            for context in (False,True) if m[2] else (False,):
+                variants.setdefault((m[1].lower(),context),{}).setdefault(m[1],set()).add(ref['id'])
+    return {(word,context) for (_,context),choices in variants.items() if len(choices)==1
+            for word,pages in choices.items() if len(pages)>=2}
+
+
+def spelling_rule(edit, base=None, evidence=()):
+    """True: known notation; False: case-sensitive lookalike; None: not a case edit."""
+    old, new = edit['before'], edit['after']
+    plain = old.translate(_WIDTH)
+    if old == new or plain.lower() != new.translate(_WIDTH).lower():
+        return None
+    if (edit.get('kind') not in ('文字','术语') or edit.get('separateReview')
+            or edit.get('localSeedSources') or edit.get('suggestedAfter',new) != new
+            or protected_math_change(old,new)):
+        return False
+    if base is not None:
+        a,b = edit['start'],edit['end']
+        if base[a:b] != old:
+            return False
+        if re.search('基因|突变|等位|位点|转录本',base[max(0,a-10):b+10]):
+            return False
+        # Do not normalize a substring of a gene, unit or longer English word.
+        if ((re.match('[A-Za-z]',plain) and a and re.match('[a-zA-Z0-9_]',base[a-1].translate(_WIDTH)))
+                or (re.search('[A-Za-z]$',plain) and re.match('[a-zA-Z0-9_]',base[b:b+1].translate(_WIDTH)))):
+            return False
+    normalized = list(old)
+    for token in re.finditer(r'(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9]*(?![A-Za-z0-9_])',new):
+        protein = base is not None and re.match(r'\s*(蛋白|激酶|受体|通路)',base[a+token.end():])
+        if (token.group() in _STANDARD_TERMS or (token.group(),False) in evidence
+                or (protein and (token.group(),True) in evidence)):
+            normalized[token.start():token.end()] = token.group()
+    return ''.join(normalized) == new
+
+
 def automatic_edit(edit, refs):
+    # The anchored pass on adoption handles known spellings. Never let a
+    # remaining case change through the generic two-character typo rule.
+    if spelling_rule(edit) is not None:return False
     if edit['confidence']!='较确定' or edit['kind']=='待确认':return False
     before,after=edit['before'],edit['after']
     if edit['kind']=='符号公式':
@@ -213,8 +269,15 @@ def refresh_automatic_references(store, material_id):
 
 def after_review(store, material_id):
     row=store.db.execute('SELECT * FROM material_pipeline WHERE material_id=?',(material_id,)).fetchone()
-    if row and row['state']=='awaiting_review' and resolved(store,material_id):
-        with store.db:store.db.execute("UPDATE material_pipeline SET state='queued_organize',error=NULL,updated=? WHERE material_id=?",(stamp(),material_id))
+    if not row or row['state']!='awaiting_review':return
+    if store.db.execute("SELECT 1 FROM segments WHERE material_id=? AND active=1 AND reviewed=0 AND TRIM(text)<>'' LIMIT 1",(material_id,)).fetchone():
+        return
+    if resolved(store,material_id):
+        # Current automatic pre-processing ends at human review. Only the
+        # legacy pipeline has an additional organisation step.
+        snap=json.loads(store.cloud_store.job(store,row['proof_job'])['snapshot']) if row['proof_job'] else {}
+        state='ready' if snap.get('handsFree') else 'queued_organize'
+        with store.db:store.db.execute("UPDATE material_pipeline SET state=?,error=NULL,updated=? WHERE material_id=?",(state,stamp(),material_id))
 
 
 def dispatch(store, method, p):

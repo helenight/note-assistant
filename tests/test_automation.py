@@ -38,6 +38,9 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(current['segments'][0]['text'],'传递信息。$\\mathrm{Ca}^{2+}$。机制数值不明确。');self.assertEqual(current['segments'][0]['original'],self.material['segments'][0]['original'])
         review=self.call('proofread.list',materialId=current['id']);pending=[e for s in review['segments'] for e in s['edits'] if e['state']=='pending'];self.assertEqual(len(pending),1)
         self.call('proofread.decide',jobId=review['jobId'],choices=[dict(editId=pending[0]['id'],decision='flag')],expectedVersions={s['segmentId']:s['expectedVersion'] for s in review['segments']})
+        self.assertEqual(self.current()['pipeline']['state'],'awaiting_review')
+        line=self.current()['segments'][0]
+        self.store.confirm_segment(line['id'],line['version'])
         self.assertEqual(self.current()['pipeline']['state'],'queued_organize')
         job=self.organized();self.call('pipeline.step',materialId=current['id'],state='organizing',jobId=job['id'],expectedState='queued_organize');self.call('pipeline.finish_organize',materialId=current['id'])
         ready=self.current();self.assertEqual(ready['pipeline']['state'],'ready');self.assertEqual(ready['segments'][0]['reviewed'],1);self.assertEqual(ready['segments'][0]['reviewMode'],'automatic');self.assertNotIn('[待确认：',ready['segments'][0]['text']);self.assertIn('机制数值不明确',ready['segments'][0]['text'])
@@ -59,6 +62,9 @@ class AutomationTests(unittest.TestCase):
         review=self.call('proofread.list',materialId=self.material['id']);pending=[e for s in review['segments'] for e in s['edits'] if e['state']=='pending']
         self.assertEqual(len(pending),1);self.assertEqual(pending[0]['confidence'],'需确认')
         self.call('proofread.decide',jobId=review['jobId'],choices=[dict(editId=pending[0]['id'],decision='ignore')],expectedVersions={s['segmentId']:s['expectedVersion'] for s in review['segments']})
+        self.assertEqual(self.current()['pipeline']['state'],'awaiting_review')
+        line=self.current()['segments'][0]
+        self.store.confirm_segment(line['id'],line['version'])
         self.assertEqual(self.current()['pipeline']['state'],'queued_organize')
         job=self.organized();self.call('pipeline.step',materialId=self.material['id'],state='organizing',jobId=job['id']);self.call('pipeline.finish_organize',materialId=self.material['id'])
         self.assertEqual(self.current()['pipeline']['state'],'ready');self.assertNotIn('机理',self.current()['segments'][0]['text'])

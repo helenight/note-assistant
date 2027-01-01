@@ -111,6 +111,40 @@ class MaterialRolesTests(unittest.TestCase):
         self.assertFalse(role['use']['enrichment'])
         self.assertEqual(role['scope']['mode'],'whole')
 
+    def test_recognized_page_is_only_a_supplement_and_checked_on_save(self):
+        self.source('课堂转写.txt', '今天比较膜运输的方向。')
+        slides = self.source('第四章PPT.pdf', '本课课件。')
+        self.assign(slides, 'courseware')
+        pid = slides['segments'][0]['id']
+        with self.store.db:
+            self.store.db.execute('UPDATE segments SET reviewed=0 WHERE id=?',(pid,))
+            self.store.db.execute('UPDATE pdf_pages SET recognized=1 WHERE segment_id=?',(pid,))
+        snap = self.call('cloud.snapshot',action='notes',lessonId=self.lesson['id'],automaticNotes=True)
+        self.assertNotIn(pid, [e['id'] for e in snap['evidence']])
+        self.assertEqual([e['id'] for e in snap['referenceEvidence']], [pid])
+        sid = snap['evidence'][0]['id']
+        pair = dict(kind='figure',pageId=pid,lectureQuote='膜运输的方向',pageQuote='Membrane',sourceId=sid,location='伪造页码',reason='对比方向')
+        card = dict(key='n1',title='膜运输',kind='机制',text='比较膜运输的方向。',sourceIds=[sid],
+                    checks=[pair,dict(pair,pageQuote='不存在的片段')])
+        result = dict(blocks=[card],summary=[dict(title='总结',text='膜运输方向。',sourceIds=[sid])])
+        quote = self.call('cloud.quote',snapshot=snap,model='fixture',reserved=.1)
+        self.call('cloud.claim',id=quote['id'])
+        self.call('cloud.finish',id=quote['id'],result=result,cost=.01)
+        self.call('cloud.adopt',id=quote['id'])
+        self.store.card_context.build(self.store,self.lesson['id'])
+        lesson = self.store.lesson(self.lesson['id'])
+        block = lesson['blocks'][0]
+        text = self.store.document_text(block['content'])
+        self.assertIn('第四章PPT.pdf',text)
+        self.assertNotIn('伪造页码',text)
+        self.assertNotIn('不存在的片段',text)
+        self.assertEqual(lesson['cardContext'][block['id']]['pages'][0]['method'],'quote')
+        pack = self.call('cloud.snapshot',action='review_pack',lessonId=self.lesson['id'])
+        self.assertNotIn('Membrane',pack['blocks'][0]['text'])
+        self.assign(slides,'reference')
+        with self.assertRaisesRegex(ValueError,'用途已变化'):
+            self.store.cloud_store.check_snapshot(self.store,snap)
+
     def test_changing_content_authority_invalidates_the_old_snapshot_even_when_role_stays_reference(self):
         self.source('课堂转写.txt','今天比较膜运输的方向。')
         slides=self.source('第四章PPT.pdf','本课课件。')

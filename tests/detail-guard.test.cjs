@@ -2,6 +2,15 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const guard = require('../desktop/detail-guard.cjs');
 
+test('Chinese connectors do not create terms or mask unsupported internal hyphens', () => {
+  const question = {q:'哪种单体受到调控？',a:'ATP-肌动蛋白单体。'};
+  const unknown = {q:'未收录的是哪一种？',a:'HLA-B27-分子。'};
+  const filtered = guard.filterQuestions([question, unknown], ['ATP结合的肌动蛋白单体，HLA-B2。']);
+  assert.deepEqual(filtered.questions, [question]);
+  assert.deepEqual(filtered.removed, [unknown]);
+  assert.deepEqual(require('../desktop/term-guard.cjs').latinTerms('IL-2-受体、ATP-肌动蛋白与HLA-B27'), ['IL-2','HLA-B27']);
+});
+
 const evidence = '线粒体前体蛋白由TOM20识别，TOM40形成通道，进入基质后导肽被切除。SNARE介导膜融合，两膜距离小于3 nm。';
 
 test('unsupported terms, cues, questions and example sentences are removed', () => {

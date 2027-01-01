@@ -70,7 +70,7 @@ test('entry points use the shared contract and do not reintroduce prompt string 
 
 test('study note v2 rules live in one frozen contract object',()=>{
   const study=prompt.STUDY_NOTE;
-  assert.equal(prompt.VERSION,4);
+  assert.equal(prompt.VERSION,5);
   assert.equal(study.version,2);
   assert.ok(prompt.TITLE.studyRule.includes('2至24字'));
   assert.ok(!prompt.TITLE.studyRule.includes('教材小节固定'));
@@ -97,7 +97,7 @@ test('study_notes_v1 reads its rules from the contract instead of copying stage 
 
 test('study note v2 permits table and flow with structural budgets', () => {
   const s = prompt.STUDY_NOTE;
-  assert.equal(prompt.VERSION, 4);
+  assert.equal(prompt.VERSION, 5);
   assert.ok(s.writerContract.includes('table'));
   assert.ok(s.writerContract.includes('flow'));
   assert.ok(s.body.includes('250'));

@@ -284,7 +284,7 @@ function messages(snap, common) {
   return promptContract.stage({
     base: common || '',
     system: promptContract.REVIEW_PACK.system,
-    quality: promptContract.REVIEW_PACK.quality,
+    quality: [promptContract.REVIEW_PACK.quality, promptContract.STUDY_NOTE.assessment].join('\n'),
     task: promptContract.REVIEW_PACK.task,
     contract: promptContract.REVIEW_PACK.contract,
     payload: {lessons, blocks, evidence},

@@ -80,6 +80,28 @@ function extrasFixture() {
   };
 }
 
+test('retry requests only missing keys, without replacing a successful sibling',async()=>{
+  const base=mockCall({});
+  let first, retried=false;
+  const r=await study.run({quote:{snap:{evidence:lecture}},call:async(messages,limit,label)=>{
+    if(label.startsWith('P5.2 写作')&&!first){
+      first=payload(messages).notes;
+      return {blocks:[blockFor(first[0])]};
+    }
+    if(label.startsWith('P5.2 重试 ')){
+      retried=true;
+      assert.equal(payload(messages).retry,true);
+      assert.deepEqual(payload(messages).notes.map(n=>n.key),[first[1].key]);
+      return {blocks:[{...blockFor(first[0]),title:'不应覆盖的重试'},blockFor(first[1])]};
+    }
+    return base(messages,limit,label);
+  }});
+  assert(retried);
+  assert.equal(r.blocks.length,12);
+  assert.equal(r.blocks[0].title,first[0].title);
+  assert(!r.warnings.some(t=>t.includes('没有写出')));
+});
+
 function mockCall(state) {
   return async (messages, maxTokens, label) => {
     if (label === 'P5.2 规划原子笔记') {
@@ -125,6 +147,61 @@ function mockCall(state) {
     return {};
   };
 }
+
+test('a truncated audit cannot edit a card, hide a failed batch, or block other batches',async()=>{
+  const base=mockCall({});
+  let calls=0,verification=[],writerTopics=[];
+  const evidence=lecture.map((s,i)=>i===0?{...s,text:s.text+'大家一定要记住导肽识别。',cleanText:s.text}:s);
+  const result=await study.run({quote:{snap:{evidence}},call:async(messages,limit,label)=>{
+    if(label.startsWith('P5.2 写作')&&!writerTopics.length)writerTopics=payload(messages).otherTopics;
+    if(label==='P5.2 独立核查'){
+      calls++;
+      const p=payload(messages);
+      assert.equal(p.cards.length,6);
+      assert.equal(p.evidence.length,6);
+      assert.equal(p.units,undefined);
+      assert.equal(p.otherTopics.length,6);
+      assert.ok(!messages[1].content.includes('"coverage"'));
+      if(calls===1)return {outputIncomplete:true,edits:[],issues:[],drops:[{key:'n1'}]};
+      return {edits:[],issues:[{key:'n7',quote:'形成外膜通道',reason:'方向疑点'}],drops:[{key:'n1'}]};
+    }
+    if(label.startsWith('核对教材')){
+      verification=JSON.parse(messages[1].content);
+      return {items:[]};
+    }
+    return base(messages,limit,label);
+  }});
+  assert.equal(calls,2);
+  assert.equal(writerTopics.length,10);
+  assert.ok(!writerTopics.some(t=>t.key==='n1'||t.key==='n2'));
+  assert.equal(verification[0].claim,'形成外膜通道');
+  assert.equal(result.blocks.length,12);
+  assert.equal(result.blocks[0].priority,3);
+  assert.equal(result.blocks[0].emphasis,'重点');
+  assert.equal(result.quality.outputIncomplete,true);
+  assert.deepEqual(result.quality.critic.failed,[['n1','n2','n3','n4','n5','n6']]);
+  assert.ok(result.warnings.some(w=>w.includes('独立核查')));
+  assert.ok(result.blocks.every(b=>!b.text.includes('独立核查')));
+});
+
+test('formal note route resolves doubts before review and respects offline setting',async()=>{
+  const base=mockCall({});let searches=0,checks=0;
+  const result=await study.run({quote:{snap:{evidence:lecture,professionalVerificationEnabled:false},search:async()=>{searches++;return []}},
+    call:async(messages,limit,label)=>{
+      if(label.startsWith('核对教材')){
+        checks++;
+        return {items:[{id:0,decision:'unknown',query:'mitochondrial protein'}]};
+      }
+      if(label==='P5.2 整理复习包')assert.ok(!messages[1].content.includes('证据不足的原句'));
+      const raw=await base(messages,limit,label);
+      const b=raw.blocks?.find(x=>x.key==='n1');
+      if(b){b.sections[0].items.push('证据不足的原句。');b.doubts.push({quote:'证据不足的原句'});}
+      return raw;
+    }});
+  assert.equal(checks,1);assert.equal(searches,0);
+  assert.equal(result.quality.evidenceReport.remaining,1);
+  assert.ok(result.blocks[0].text.includes('证据不足的原句'));
+});
 
 test('study_notes_v1 produces atomic notes with coverage, recall, links and extras', async () => {
   const state = {};
@@ -201,6 +278,50 @@ test('a coverage repair card receives the same details, quotes and title checks'
   assert.ok(!repaired.expandedDetails.includes('回忆提示'));
   assert.ok(!repaired.expandedDetails.includes('自测'));
   assert.ok(repaired.text.length <= 700);
+});
+
+test('named examples need explanations even when cited or next to a cited segment', async () => {
+  const extra = {id:'new',role:'lecture',sectionTitle:lecture[0].sectionTitle,
+    text:'这种结构叫做生长锥，growth cone。它位于突起的末端。'};
+  const snap = {evidence:[lecture[0],extra,...lecture.slice(1)]};
+  const run = async (cited, answer) => {
+    const base = mockCall({});
+    let request, reviewed = false;
+    const result = await study.run({quote:{snap},call:async (messages,limit,label) => {
+      if (label.includes('补写未归属')) {
+        request=JSON.parse(messages[1].content.split('\n').at(-1));
+        return {updates:[{key:'n1',sourceIds:['new'],sections:[
+          {kind:'paragraph',heading:'生长锥',items:[answer]}]}]};
+      }
+      if (label.includes('独立核查') && payload(messages).cards?.some(c=>c.text.includes(answer))) reviewed=true;
+      const value=await base(messages,limit,label);
+      if(label.includes('规划原子')) value.notes[0].sourceIds.push('new');
+      if(label.includes('写作') && value.blocks[0].key==='n1'){
+        value.blocks[0].sourceIds = cited ? ['L1','new'] : ['L1'];
+        value.blocks[0].terms.push({term:'生长锥',meaning:'growth cone'});
+      }
+      return value;
+    }});
+    return {result,request,reviewed};
+  };
+  for(const cited of [false,true]){
+    const {request,result,reviewed}=await run(cited,'生长锥位于突起的末端。');
+    assert.ok(request?.cards.some(c=>c.key==='n1'));
+    assert.deepEqual(request.units.flatMap(u=>u.sourceIds),['new']);
+    assert.ok(!request.units[0].text.includes('TOM20'));
+    assert.deepEqual(request.units[0].points,['生长锥']);
+    assert.ok(reviewed);
+    assert.equal(result.blocks.length,12);
+    assert.match(result.blocks[0].text,/生长锥位于突起的末端/);
+    assert.equal(result.blocks[0].sourceIds.filter(id=>id==='new').length,1);
+    assert.deepEqual(result.quality.coverage.missingPoints,[]);
+    assert.equal(result.quality.calls.coverage,1);
+    const bad=(await run(cited,'本段继续讲蛋白转运。')).result;
+    assert.ok(!bad.blocks[0].text.includes('本段继续'));
+    assert.ok(bad.warnings.some(w=>w.includes('生长锥')));
+    assert.ok(bad.quality.outputIncomplete);
+    if(!cited) assert.deepEqual(bad.quality.coverage.unassigned,['new']);
+  }
 });
 
 test('a question removed by the detail guard still leaves one grounded self-test', async () => {
@@ -478,6 +599,28 @@ test('flow arrows are stripped so the renderer does not double them', () => {
   assert.deepEqual(section.items, ['A', 'B', 'C', 'D']);
 });
 
+test('long flows keep the writer’s steps even when inline arrows make more than seven nodes', () => {
+  const items = ['起始状态', '结合→解离', '水解→弱结合', '释放→摆动', '复位→循环'];
+  const [section] = study.normalizeSections({sections:[{heading:'运动循环',kind:'flow',items}]});
+  assert.equal(section?.kind,'steps');
+  assert.deepEqual(section.items,items);
+  const text = study.serializeSections([section]);
+  assert.ok(text.includes('## 运动循环'));
+  assert.ok(text.includes('5. 复位→循环'));
+  for (const source of [items.join('→'),items.join('→').split('→')]) {
+    const [fallback] = study.normalizeSections({sections:[{heading:'过程',kind:'flow',items:source}]});
+    assert.equal(fallback.kind,'steps');
+    assert.ok(fallback.items.length<=5);
+    assert.equal(fallback.items.join('→').replace(/\s/g,''),items.join('→'));
+  }
+});
+
+test('a fourth paragraph is retained within the five-item section limit', () => {
+  const items=['定义。','分类。','分布。','适用条件与例外。'];
+  const [section]=study.normalizeSections({sections:[{heading:'组成',kind:'paragraph',items}]});
+  assert.deepEqual(section.items,items);
+});
+
 test('serializeNote emits a table and an arrow line', () => {
   const text = study.serializeNote({core: '核心。', sections: [
     {heading: '比较', kind: 'table', columns: ['维度', 'A', 'B'], rows: [['场所', '质', '核']]},
@@ -658,6 +801,22 @@ test('a long core is clamped once and critic edits still apply', () => {
   const [edited] = critic.blocks;
   assert.equal(edited.text.split(block.core).length - 1, 1, 'the body contains the core exactly once');
   assert.ok(edited.text.includes('课堂定义内容已修正。'));
+});
+
+test('a second update to the same full card keeps the closing review and its sources', () => {
+  const block = blockFor({key:'n1', title:'结构', allowedSourceIds:['L1']});
+  block.sections.push({heading:'对照', kind:'paragraph', items:['对照实验。']});
+  block.text = study.serializeNote(block);
+  const updates = [
+    {key:'n1', sourceIds:['L2'], sections:['结构','功能'].map(heading=>({heading,kind:'paragraph',items:['知识点。']}))},
+    {key:'n1', sourceIds:['L3'], sections:[{heading:'课程回顾',kind:'bullets',items:['信号转导与细胞活动的关系。']}]},
+  ];
+  const options = {allowed:new Set(['L2','L3']), unitIds:new Map(), lectureIds:new Set(['L1','L2','L3'])};
+  study.applyCoverageMerge([block], {updates}, options);
+  assert.equal(block.sections.length, 5);
+  assert.ok(block.expandedDetails?.includes('信号转导与细胞活动的关系。'));
+  assert.deepEqual(block.sourceIds,['L1','L2','L3']);
+  assert.deepEqual(study.applyCoverageMerge([block], {updates}, options), []);
 });
 
 test('coverage merge respects the five-section and six-term caps', () => {

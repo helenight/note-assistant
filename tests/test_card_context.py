@@ -54,11 +54,39 @@ class CardContextTests(unittest.TestCase):
         self.assertEqual(context['cited'], [[20.0, 30.0]])
         self.assertEqual(context['ranges'], [[20.0, 40.0]], 'the whole labelled block is playable')
 
+    def test_same_process_different_subject_is_not_an_illustration(self):
+        query = '临界浓度与踏车行为\n微丝的组装和解聚。'
+        page = dict(title='微管的组装', text='微管的组装，微管蛋白与微管。微管的踏车行为。微管。')
+        self.assertTrue(card_context._different_subject(query, page, 1))
+        self.assertFalse(card_context._different_subject('微管与微丝比较', page))
+        page = dict(title='ATP在聚合中的作用', text='聚合作用。聚合。聚合。聚合。ATP帽。ATP帽。ATP帽。')
+        hits = card_context._topic_hits('ATP帽与微丝末端动态', page)
+        self.assertEqual(hits, 3)
+        self.assertFalse(card_context._different_subject('ATP帽与末端动态', page, hits))
+
     def test_pages_come_from_the_matching_courseware_page(self):
         context = self.store.card_context.get(self.store, self.lesson['id'])['CARD']
         self.assertTrue(context['pages'], 'a page is suggested')
         self.assertEqual(context['pages'][0]['segmentId'], 'P1')
         self.assertIn('期前收缩', context['pages'][0]['title'])
+
+    def test_distractor_with_matching_process_cannot_fill_a_spare_thumbnail(self):
+        doc = dict(type='doc', content=[
+            dict(type='paragraph', attrs=dict(field='terms'),
+                 content=[dict(type='text', text='踏车行为 ｜ 肌动蛋白单体')]),
+            dict(type='paragraph', content=[dict(type='text', text='微丝的组装与解聚。')]),
+            dict(type='noteDetails', content=[dict(type='text', text='相关主题：微管')]),
+        ])
+        with self.store.db:
+            self.store.db.execute("UPDATE blocks SET title='微丝的踏车行为',content=? WHERE id='CARD'",
+                                  (json.dumps(doc),))
+            self.store.db.execute("UPDATE segments SET text=? WHERE id='P1'",
+                                  ('微丝的踏车行为\n肌动蛋白单体，微丝的组装与解聚。',))
+            self.store.db.execute("UPDATE segments SET text=? WHERE id='P2'",
+                                  ('微管的组装\n微管的踏车行为。' + '微管和微管蛋白。' * 6,))
+        card_context.build(self.store, self.lesson['id'])
+        pages = card_context.get(self.store, self.lesson['id'])['CARD']['pages']
+        self.assertEqual([item['segmentId'] for item in pages], ['P1'])
 
     def test_manual_save_keeps_the_choice_and_rejects_foreign_pages(self):
         saved = self.store.dispatch('cardctx.save', {'blockId': 'CARD', 'ranges': [[20, 45]],

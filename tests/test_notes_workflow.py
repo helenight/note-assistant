@@ -31,6 +31,20 @@ class NotesWorkflowTests(unittest.TestCase):
     def call(self, method, **params):
         return self.store.dispatch(method, params)
 
+    def test_course_term_index_uses_only_bilingual_fields_from_current_course(self):
+        from worker.cloud_store import course_term_pairs
+        course = self.lesson['course_id']
+        other = self.store.create_course('另一课程')
+        for cid, name in [(course, '形成蛋白'), (other['id'], '无关蛋白')]:
+            lid = self.store.create_lesson(cid, '前一节')['id']
+            block = self.store.add_block(lid)['blocks'][-1]
+            doc = dict(type='doc', content=[
+                dict(type='paragraph', attrs=dict(field='terms'), content=[
+                    dict(type='text', text=name+'（formin） ｜ 未配对')]),
+                dict(type='paragraph', content=[dict(type='text', text='不引用正文（test）')])])
+            self.store.save_block(block['id'], name, '概念', doc, [], 1)
+        self.assertEqual(course_term_pairs(self.store,course),[dict(zh='形成蛋白',term='formin')])
+
     def test_user_request_uses_processed_sources_and_reuses_an_active_task(self):
         pending = self.material('未处理.txt', '这部分尚未处理。')
         task = self.call('notes.request', lessonId=self.lesson['id'])
@@ -202,6 +216,20 @@ class NotesWorkflowTests(unittest.TestCase):
         self.assertEqual(lesson['automaticNotes']['unresolvedDoubts'], 1)
         self.assertEqual(len(lesson['blocks']), 1)
         self.assertEqual(len(self.call('cloud.list')), 1)
+
+    def test_study_notes_partial_critic_and_doubts_are_visible_after_save(self):
+        task = self.call('notes.request', lessonId=self.lesson['id'])
+        quote, snap = self.quote(task)
+        result = self.result(snap)
+        result['quality'] = dict(workflow='study_notes_v1', outputIncomplete=True, evidenceReport=dict(remaining=1))
+        result['warnings'] = ['独立核查有 1 批未完成。']
+        self.call('cloud.finish', id=quote['id'], result=result, cost=.01)
+        self.call('notes.settle', taskId=task['id'])
+        state = self.call('lesson.get', lessonId=self.lesson['id'])['automaticNotes']
+        self.assertTrue(state['qualityPending'])
+        self.assertEqual(state['qualityWarnings'], result['warnings'])
+        self.assertEqual(state['unresolvedDoubts'], 1)
+        self.assertEqual(state['state'], 'ready')
 
     def test_regeneration_preserves_annotations_and_manual_links_when_the_title_changes(self):
         self.generate('膜运输')

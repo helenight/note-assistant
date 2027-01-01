@@ -88,7 +88,7 @@ def pending_proofread_segments(store, material_id):
     for row in store.rows("SELECT id,snapshot FROM cloud_jobs WHERE action='proofread' AND adopted=1 ORDER BY created DESC"):
         try: snap = json.loads(row['snapshot'])
         except (TypeError, ValueError): continue
-        if snap.get('materialId') == material_id:
+        if snap.get('materialId') == material_id and not snap.get('assistVersion'):
             job = row['id']; break
     if not job: return set()
     return {row['segment_id'] for row in store.rows('''SELECT DISTINCT e.segment_id FROM proofread_edits e
@@ -389,6 +389,11 @@ def save_cards(store, item, snap, result):
     snap['blocks'] += [b for b in blocks if b['id'] not in known]
     if snap.get('automaticNotes'):
         snap['generatedBlockIds'] = [b['id'] for b in blocks]
+        # Reused IDs can otherwise retain the previous edition's thumbnails
+        # forever. The normal local prepare path rebuilds missing contexts.
+        if any(b.get('checks') for b in result['blocks']):
+            store.db.executemany('DELETE FROM card_context WHERE block_id=? AND manual=0',
+                                 [(b['id'],) for b in blocks])
     store.db.execute('UPDATE cloud_jobs SET snapshot=? WHERE id=?', (json.dumps(snap, ensure_ascii=False), item['id']))
     return stats
 
@@ -604,8 +609,10 @@ def lesson_state(store, lesson_id):
     if row['job_id'] and result['state']=='ready':
         saved=store.db.execute('SELECT result,snapshot FROM cloud_jobs WHERE id=?',(row['job_id'],)).fetchone()
         content=json.loads(saved['result'] or '{}') if saved else {}
-        quality=content.get('quality',{});verification=content.get('professionalVerification') or {}
-        result['qualityPending']=bool(quality.get('outputIncomplete') or verification.get('partial') or verification.get('remaining'))
+        quality=content.get('quality',{});verification=content.get('professionalVerification') or quality.get('evidenceReport') or {}
+        if quality.get('workflow') == 'study_notes_v1':
+            result['qualityWarnings'] = [w for w in content.get('warnings') or [] if isinstance(w, str) and w.strip()]
+        result['qualityPending']=bool(result.get('qualityWarnings') or quality.get('outputIncomplete') or verification.get('partial') or verification.get('remaining'))
         result['unresolvedDoubts']=verification.get('remaining',0)
         usability=quality.get('usability') or {}
         if usability.get('version')==1:

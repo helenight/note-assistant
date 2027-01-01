@@ -13,6 +13,9 @@ except ImportError:
 
 
 def initialize(store):
+    try:from . import review_assist
+    except ImportError:import review_assist
+    review_assist.initialize(store)
     recording_markers.initialize(store)
     pipeline_store.initialize(store)
     store.db.executescript('''
@@ -243,12 +246,23 @@ def invalidate(store, ids):
 
 
 def adopt(store, item, snap, result):
+    formatted = {}
+    spellings = pipeline_store.lesson_spellings(snap)
     for span in result['segments']:
         original=next(s for s in snap['materialSegments'] if s['id']==span['segmentId'])
         store.db.execute('INSERT INTO proofread_reviews VALUES(?,?,?,?)',(item['id'],original['id'],original['text'],original['version']))
+        anchored = []
         for edit in span['edits']:
-            store.db.execute('INSERT INTO proofread_edits(id,job_id,segment_id,detail) VALUES(?,?,?,?)',(uuid.uuid4().hex,item['id'],original['id'],json.dumps(edit,ensure_ascii=False)))
+            safe = pipeline_store.spelling_rule(edit,original['text'],spellings) is True
+            state = 'accepted' if safe else 'pending'
+            detail = dict(edit,automaticDecision=True) if safe else edit
+            anchored.append(dict(detail,state=state))
+            store.db.execute('INSERT INTO proofread_edits(id,job_id,segment_id,detail,state) VALUES(?,?,?,?,?)',(uuid.uuid4().hex,item['id'],original['id'],json.dumps(detail,ensure_ascii=False),state))
+        if any(e['state']=='accepted' for e in anchored):
+            formatted[original['id']] = dict(baseText=original['text'],expectedVersion=original['version'],edits=anchored)
         store.db.execute('UPDATE segments SET reviewed=0 WHERE id=?',(original['id'],))
+    if formatted:
+        write_review_spans(store,item['id'],snap['materialId'],formatted,confirm=False)
     invalidate(store,[s['segmentId'] for s in result['segments']])
     store.db.execute("UPDATE materials SET status='review' WHERE id=?",(snap['materialId'],))
 
@@ -263,10 +277,38 @@ def rendered(base, edits, include_flags=False):
     result.append(base[cursor:]);return ''.join(result)
 
 
+def seed_suggestion(base,edit):
+    """Recover a missing candidate only for the specific pending occurrence."""
+    before=edit['before']
+    if (edit['state']!='pending' or edit['kind']=='符号公式' or before.count('总和')!=1
+            or '种核' in edit['after'] or '种核' in (edit.get('suggestedAfter') or '')
+            or re.search('未完整|未通过|没有准确引用|格式不完整|未应用这些建议',edit['reason'])
+            or base[edit['start']:edit['end']]!=before):return None
+    pos=edit['start']+before.index('总和')
+    left,right=base[max(0,pos-55):pos],base[pos+2:pos+57]
+    if not re.search(r'(?:提供|加入|形成|作为|组成|添加|产生|叫做|称为)(?:了|的|这样|这种|这个|一个|这样一个){0,3}$',left):return None
+    if not re.search(r'微丝|[肌机]动蛋白|低聚物|限速步骤|亚基|成核反应|快速延长',left+' '+right):return None
+    clause=re.split('[。，；]',left[-12:])[-1]+re.split('[。，；]',right[:8])[0]
+    if re.search(r'长度|数值|数量|大小|质量|分数|面积|总量|之和|相加|求和|等于',clause):return None
+    return before.replace('总和','种核')
+
+
+def seed_pages(store,material_id,snap):
+    # A legacy provider saw only its selected excerpts. Verify separately
+    # against current, in-scope pages, and label this as a LOCAL suggestion.
+    original={r['id']:r['text'] for r in snap.get('referenceEvidence',[])
+              if r.get('useTerms') is not False and r.get('role') not in ('ignore','lecture')
+              and re.search(r'低聚物\s*[（(]\s*种核\s*[）)]',r['text'])}
+    if not original:return []
+    materials={r['materialId'] for r in snap['referenceEvidence'] if r['id'] in original}
+    pages,_=pipeline_store.references(store,store.exists('materials',material_id),materials,terms_only=True)
+    return [r for r in pages if r['role'] not in ('ignore','lecture') and original.get(r['id'])==r['text']][:3]
+
+
 def listing(store, material_id):
     store.exists('materials',material_id)
-    rows=store.rows("SELECT j.* FROM cloud_jobs j WHERE action='proofread' AND adopted=1 ORDER BY created DESC")
-    item=next((r for r in rows if json.loads(r['snapshot']).get('materialId')==material_id),None)
+    rows=store.rows("SELECT j.* FROM cloud_jobs j WHERE action='proofread' AND adopted=1 ORDER BY created DESC,j.rowid DESC")
+    item=next((r for r in rows if json.loads(r['snapshot']).get('materialId')==material_id and not json.loads(r['snapshot']).get('assistVersion')),None)
     if not item: return None
     snap=json.loads(item['snapshot']);context_stale=False
     try: pipeline_store.check_references(store,snap)
@@ -274,14 +316,39 @@ def listing(store, material_id):
     for source in snap.get('evidence',[]):
         current=store.exists('segments',source['id'])
         if not current['active'] or not current['reviewed'] or current['version']!=source['version']: context_stale=True
-    spans=[]
+    spans=[];seed_refs=None;blocked=None
+    spellings = pipeline_store.lesson_spellings(snap)
     for row in store.rows('SELECT * FROM proofread_reviews WHERE job_id=?',(item['id'],)):
         segment=store.exists('segments',row['segment_id'])
         edits=[{**json.loads(e['detail']),'id':e['id'],'state':e['state']} for e in store.rows('SELECT * FROM proofread_edits WHERE job_id=? AND segment_id=? ORDER BY rowid',(item['id'],segment['id']))]
         variants=(rendered(row['base_text'],edits),rendered(row['base_text'],edits,include_flags=True))
         text_stale=not segment['active'] or segment['version']!=row['version'] or segment['text'] not in variants and source_view(store,segment) not in variants
         stale=context_stale or text_stale
-        spans.append(dict(segmentId=segment['id'],page=segment['page'],baseText=row['base_text'],expectedVersion=row['version'],stale=stale,textStale=text_stale,referenceStale=context_stale,edits=edits))
+        if not stale and not segment['reviewed'] and '总和' in row['base_text']:
+            for e in edits:
+                candidate=seed_suggestion(row['base_text'],e)
+                if not candidate:continue
+                if seed_refs is None:seed_refs=seed_pages(store,material_id,snap)
+                if not seed_refs:continue
+                if blocked is None:
+                    try:from . import review_assist
+                    except ImportError:import review_assist
+                    blocked=review_assist.blocked_segments(store,material_id)
+                if segment['id'] in blocked:continue
+                pages='、'.join(r['location'] for r in seed_refs)
+                prior=e.get('suggestedAfter',e['after'])
+                note='原建议：“'+(prior or '删除')+'”。' if prior!=e['before'] else ''
+                e.update(kind='待确认',confidence='需确认',after=e['before'],suggestedAfter=candidate,
+                         localSeedSources=[r['id'] for r in seed_refs],
+                         separateReview=bool(note and e['before']!='总和'),
+                         reason=('本地资料核对：'+pages+' 写作“低聚物（种核）”。仅建议核对这个词，其余原话不变。'+note+e['reason'])[:600])
+        for e in edits:
+            e['formatOnly'] = e['state']=='pending' and pipeline_store.spelling_rule(e,row['base_text'],spellings) is True
+        accepted_only = (not stale and not segment['reviewed'] and bool(edits)
+                         and all(e['state']=='accepted' and not e.get('separateReview') for e in edits)
+                         and segment['text']==variants[0] and bool(segment['text'].strip())
+                         and not any(mark in segment['text'] for mark in ('〔?〕','待确认')))
+        spans.append(dict(segmentId=segment['id'],page=segment['page'],baseText=row['base_text'],expectedVersion=row['version'],stale=stale,textStale=text_stale,referenceStale=context_stale,edits=edits,acceptedOnly=accepted_only))
     result=json.loads(item['result']) if item.get('result') else {}
     return dict(jobId=item['id'],segments=spans,references=[dict(id=r['id'],location=r['location'],reviewed=r['reviewed']) for r in snap.get('referenceEvidence',[]) if 'referenceUsedIds' not in snap or r['id'] in snap['referenceUsedIds']],unavailable=snap.get('referenceUnavailable',[]),warnings=result.get('normalizationWarnings',[]))
 
@@ -345,7 +412,108 @@ def assert_material_resolved(store, material_id):
         raise ValueError('请先接受、忽略或标记未处理的 AI 校对建议，再确认文字')
 
 
+def write_review_spans(store, job_id, material_id, edited, *, confirm, new_flags=()):
+    """Persist decisions and their anchored text in the caller's transaction."""
+    changed = []
+    for key, span in edited.items():
+        current = store.exists('segments', key)
+        if not current['active'] or current['version'] != span['expectedVersion']:
+            raise ValueError('文字已修改，请重新预校对')
+        text = rendered(span['baseText'], span['edits'])
+        unresolved = any(e['state'] in {'pending', 'flagged'} for e in span['edits'])
+        reviewed = int(confirm and not unresolved)
+        if text != current['text'] or key in new_flags:
+            changed.append(key)
+            store.db.execute('UPDATE segments SET text=?,version=version+1,reviewed=? WHERE id=?', (text, reviewed, key))
+            store.db.execute('UPDATE proofread_reviews SET version=version+1 WHERE job_id=? AND segment_id=?', (job_id, key))
+        elif reviewed != current['reviewed'] and (reviewed or unresolved):
+            store.db.execute('UPDATE segments SET reviewed=? WHERE id=?', (reviewed, key))
+    if changed:
+        invalidate(store, changed)
+        store.db.execute("UPDATE materials SET status='review' WHERE id=?", (material_id,))
+    return changed
+
+
+def automatic_state(edit, sources):
+    if edit.get('localSeedSources'):return 'pending'
+    if pipeline_store.spelling_rule(edit) is not None:
+        return 'accepted' if edit.get('formatOnly') else 'pending'
+    reason = edit.get('reason') or ''
+    if reason.startswith(('本批校对结果未完整返回', '本批请求未完整返回', 'AI 校对建议格式不完整')):
+        return 'pending'
+    if any(mark in reason for mark in ('AI 的建议没有准确引用',
+            '本段有 ', 'AI 没有提供可核查的资料出处', '所引资料中没有找到建议术语', '原文暂不修改')):
+        return 'ignored'
+    if edit['kind'] == '术语':
+        if edit['confidence'] != '较确定':
+            return 'pending'
+        term = ''.join(edit['after'].split()).casefold()
+        if (len(term) >= 2 and not pipeline_store.protected_math_change(edit['before'], edit['after'])
+                and any(term in sources.get(sid, '') for sid in edit['sourceIds'])):
+            return 'accepted'
+        return 'pending'
+    return 'accepted' if pipeline_store.automatic_edit(edit, []) else 'pending'
+
+
+def automatic_review(store, material_id, *, finalize):
+    data = listing(store, material_id)
+    if not data:
+        return dict(accepted=0, ignored=0, pending=0, changed=0)
+    job_id = data['jobId']
+    snap = json.loads(store.cloud_store.job(store, job_id)['snapshot'])
+    sources = {s['id']: ''.join(s['text'].split()).casefold()
+               for s in snap.get('evidence', []) + snap.get('referenceEvidence', [])}
+    originals = {s['id']: s for s in snap['materialSegments']}
+    edited = {}
+    accepted = ignored = 0
+    with store.db:
+        for span in data['segments']:
+            key = span['segmentId']
+            if span['referenceStale']:
+                continue
+            legacy = span['textStale']
+            if legacy:
+                # 2.4.1 could mark edits accepted without ever writing text.
+                # Only recover on explicit re-application to the untouched snapshot.
+                original = originals.get(key)
+                current = store.exists('segments', key)
+                if not (finalize and original and current['active']
+                        and current['version'] == span['expectedVersion'] == original['version']
+                        and current['text'] == span['baseText'] == original['text']
+                        and any(e['state'] == 'accepted' for e in span['edits'])):
+                    continue
+                edited[key] = span
+            for edit in span['edits']:
+                if edit['state'] != 'pending' and not (legacy and edit['state'] == 'accepted'):
+                    continue
+                state = automatic_state(edit, sources)
+                if state == edit['state']:
+                    continue
+                detail={k:v for k,v in edit.items() if k not in {'id','state'}}
+                detail['automaticDecision']=True
+                store.db.execute('UPDATE proofread_edits SET state=?,detail=? WHERE id=?',(state,json.dumps(detail,ensure_ascii=False),edit['id']))
+                edit['state'] = state
+                accepted += state == 'accepted'
+                ignored += state == 'ignored'
+                edited[key] = span
+        changed = write_review_spans(store, job_id, material_id, edited, confirm=False)
+        counts = {row['state']: row['n'] for row in store.rows(
+            'SELECT state,COUNT(*) AS n FROM proofread_edits WHERE job_id=? GROUP BY state', (job_id,))}
+        pending = counts.get('pending', 0)
+        if finalize:
+            unreviewed = store.db.execute("SELECT 1 FROM segments WHERE material_id=? AND active=1 AND reviewed=0 AND TRIM(text)<>'' LIMIT 1", (material_id,)).fetchone()
+            state = 'awaiting_review' if pending or unreviewed else 'ready'
+            store.db.execute('''INSERT INTO material_pipeline(material_id,state,proof_job,applied,error,updated) VALUES(?,?,?,?,NULL,?)
+                ON CONFLICT(material_id) DO UPDATE SET state=excluded.state,proof_job=excluded.proof_job,applied=excluded.applied,error=NULL,updated=excluded.updated''',
+                (material_id, state, job_id, counts.get('accepted', 0), pipeline_store.stamp()))
+    return dict(accepted=accepted, ignored=ignored, pending=pending, changed=len(changed))
+
+
 def dispatch(store, method, p):
+    if method.startswith('review.assist_'):
+        try:from . import review_assist
+        except ImportError:import review_assist
+        return review_assist.dispatch(store,method,p)
     if method.startswith('review.marker'):return recording_markers.dispatch(store,method,p)
     if method=='review.match_audio':
         materials=store.rows("SELECT * FROM materials WHERE lesson_id=? AND id NOT IN (SELECT id FROM deleted_records WHERE table_name='materials')",(p['lessonId'],))
@@ -357,50 +525,116 @@ def dispatch(store, method, p):
         item=store.cloud_store.job(store,p['jobId']);snap=json.loads(item['snapshot']);material=store.exists('materials',snap['materialId'])
         data=listing(store,material['id'])
         if not data or data['jobId']!=item['id']: raise ValueError('请使用最新的校对建议')
-        span=next((s for s in data['segments'] if s['segmentId']==p['segmentId']),None)
-        edit=next((e for e in (span['edits'] if span else []) if e['id']==p['editId']),None)
-        if not span or not edit or edit['state'] not in {'pending','flagged'}: raise ValueError('这条建议已处理，请刷新')
-        current=store.exists('segments',span['segmentId'])
-        candidate=edit.get('suggestedAfter') or (edit['after'] if edit['after']!=edit['before'] else None)
-        if not candidate:
-            found=re.search(r'(?:疑为|应为|改为|建议(?:改为|核对为))\s*[“"]([^”"]{1,40})[”"]',edit.get('reason') or '')
-            candidate=found.group(1) if found else None
-        changed=False
-        text=current['text']
-        # A text-stale suggestion refers to wording that has already moved on.
-        # Never overwrite the person's newer text with it; clearing it confirms
-        # the line as it stands now. A reference-only change does not invalidate
-        # an anchored wording edit.
-        if span.get('textStale',span['stale']):
-            candidate=None
-        if candidate and candidate!=edit['before']:
-            index=text.find(edit['before'])
-            if index<0: raise ValueError('原文已修改，找不到这条建议的原位置；请重新预校对')
-            text=text[:index]+candidate+text[index+len(edit['before']):]
-            changed=True
+        if 'finishAccepted' in p:
+            versions = p['finishAccepted']
+            eligible = {s['segmentId']:s['expectedVersion'] for s in data['segments'] if s['acceptedOnly']}
+            if (not isinstance(versions,dict) or not versions or
+                    any(k not in eligible or eligible[k]!=v for k,v in versions.items())):
+                raise ValueError('部分段落仍有疑问或已变更，请刷新后重新核对')
+            with store.db:
+                for key,version in versions.items():
+                    row=store.db.execute('UPDATE segments SET reviewed=1 WHERE id=? AND version=? AND reviewed=0 AND active=1',(key,version))
+                    if row.rowcount!=1:raise ValueError('段落状态已变化，请刷新')
+                    store.db.execute("INSERT OR REPLACE INTO segment_review_mode VALUES(?,'manual')",(key,))
+                store.db.execute("""UPDATE materials SET status='confirmed' WHERE id=? AND NOT EXISTS
+                    (SELECT 1 FROM segments WHERE material_id=? AND active=1 AND reviewed=0)""",
+                    (material['id'], material['id']))
+            pipeline_store.after_review(store,material['id'])
+            return listing(store,material['id'])
+        batch = 'selected' in p
+        choices = p['selected'] if batch else [p]
+        if not isinstance(choices, list) or not choices:
+            raise ValueError('请先选择修改建议')
+        by_id = {e['id']:(s,e) for s in data['segments'] for e in s['edits']}
+        touched, changed, separate = {}, {}, set()
+        for choice in choices:
+            span, edit = by_id.get(choice.get('editId'), (None, None))
+            if (not edit or span['segmentId'] != choice.get('segmentId') or edit['id'] in changed
+                    or edit['state'] not in (('pending',) if batch else ('pending','flagged'))):
+                raise ValueError('这条建议已处理，请刷新')
+            key = span['segmentId']
+            if batch and (span['stale'] or choice.get('expectedVersion') != span['expectedVersion']
+                          or (key not in touched and store.exists('segments',key)['reviewed'])):
+                raise ValueError('文字或参考资料已修改，请刷新后重新核对')
+            if span['textStale'] or choice.get('expectedVersion',span['expectedVersion']) != span['expectedVersion']:
+                raise ValueError('文字已修改，请刷新后重新核对')
+            candidate = edit.get('suggestedAfter') or edit['after']
+            if candidate == edit['before']:
+                found = re.search(r'(?:疑为|应为|改为|建议(?:改为|核对为))\s*[“"]([^”"]{1,40})[”"]', edit.get('reason') or '')
+                if found:
+                    candidate = found.group(1)
+            if (('expectedSuggestion' in choice and choice['expectedSuggestion'] != edit.get('suggestedAfter'))
+                    or (edit.get('localSeedSources') and 'expectedSuggestion' not in choice)
+                    or (batch and (candidate == edit['before'] or candidate != choice.get('replacement')))):
+                raise ValueError('核对建议或参考资料已变化，请刷新后再采用')
+            edit['state'] = 'accepted' if candidate != edit['before'] else 'ignored'
+            edit['after'] = candidate
+            changed[edit['id']] = edit
+            touched[key] = span
+            if edit.get('separateReview'):
+                separate.add(key)
+        # Rebuild once per segment from original anchors, even for repeated words.
+        complete = {}
+        for key, span in touched.items():
+            value = rendered(span['baseText'], span['edits'])
+            if batch and ('〔?〕' in value or '待确认' in value):
+                continue
+            if (p.get('finish',True) is True and key not in separate
+                    and not any(e['state'] in {'pending','flagged'} for e in span['edits'])):
+                if not value.strip():
+                    raise ValueError('空白内容不能标为已校对')
+                complete[key] = span
         with store.db:
-            store.db.execute('UPDATE proofread_edits SET state=? WHERE id=?',('accepted' if changed else 'ignored',edit['id']))
-            # The rest of this segment is now judged by the person; stale anchors
-            # from the same segment must not remain as pending work.
-            store.db.execute("UPDATE proofread_edits SET state='ignored' WHERE job_id=? AND segment_id=? AND id<>? AND state='pending'",(item['id'],span['segmentId'],edit['id']))
-            store.db.execute('UPDATE segments SET text=?,version=version+1,reviewed=1 WHERE id=?',(text,span['segmentId']))
-            store.db.execute('UPDATE proofread_reviews SET version=version+1 WHERE job_id=? AND segment_id=?',(item['id'],span['segmentId']))
-        try: invalidate(store,[span['segmentId']])
-        except Exception: pass
-        try: pipeline_store.after_review(store,material['id'])
-        except Exception: pass
+            for edit in changed.values():
+                detail = {k:v for k,v in edit.items() if k not in {'id', 'state','formatOnly'}}
+                store.db.execute('UPDATE proofread_edits SET state=?,detail=? WHERE id=?',
+                                 (edit['state'], json.dumps(detail, ensure_ascii=False), edit['id']))
+            partial = {k:v for k,v in touched.items() if k not in complete}
+            if partial:
+                write_review_spans(store, item['id'], material['id'], partial, confirm=False)
+            if complete:
+                write_review_spans(store, item['id'], material['id'], complete, confirm=True)
+                store.db.executemany("INSERT OR REPLACE INTO segment_review_mode VALUES(?,'manual')", [(k,) for k in complete])
+                store.db.execute("""UPDATE materials SET status='confirmed' WHERE id=? AND NOT EXISTS
+                    (SELECT 1 FROM segments WHERE material_id=? AND active=1 AND reviewed=0)""",
+                    (material['id'], material['id']))
+        pipeline_store.after_review(store,material['id'])
         return listing(store,material['id'])
     if method=='proofread.decide':
         item=store.cloud_store.job(store,p['jobId']);snap=json.loads(item['snapshot'])
         data=listing(store,snap['materialId'])
         if not data or data['jobId']!=item['id']: raise ValueError('请使用最新的校对建议')
-        choices=p.get('choices');versions=p.get('expectedVersions',{});confirm=p.get('confirm',True)
+        choices=p.get('choices');versions=p.get('expectedVersions',{})
         if not isinstance(choices,list) or not choices or len(choices)>10000 or len({x.get('editId') for x in choices})!=len(choices): raise ValueError('请选择有效的校对建议')
+        finish_selected=p.get('finishSelected') is True
+        unchanged={c['editId'] for c in choices if c.get('decision')=='confirmUnchanged'}
+        if unchanged:
+            if not finish_selected or len(unchanged)!=len(choices):raise ValueError('请单独确认已核对的原文')
+            eligible=set()
+            for span in data['segments']:
+                pending=[e for e in span['edits'] if e['state']=='pending']
+                if not any(e['id'] in unchanged for e in pending):continue
+                if (span['stale'] or any(e['state']=='flagged' for e in span['edits'])
+                        or any(e['id'] not in unchanged or e['kind']!='待确认' or e['before']!=e['after']
+                               or e.get('suggestedAfter') or e.get('separateReview') or e.get('localSeedSources')
+                               or re.search(r'(?:疑为|应为|改为|建议(?:改为|核对为))\s*[“"]([^”"]{1,40})[”"]',e['reason'])
+                               for e in pending)
+                        or rendered(span['baseText'],span['edits'])!=store.exists('segments',span['segmentId'])['text']):
+                    raise ValueError('本段还有其他修改建议或文字已变化，请逐条核对')
+                eligible.update(e['id'] for e in pending)
+            if eligible!=unchanged:raise ValueError('疑点已处理，请刷新')
+            choices=[dict(c,decision='ignore') for c in choices]
+        elif finish_selected and any(c.get('decision') not in ('accept','keepOriginal') for c in choices):raise ValueError('只能确认已核对的修改建议')
         edited={};new_flags=set();spans={s['segmentId']:s for s in data['segments']}
         all_edits={e['id']:(s,e) for s in data['segments'] for e in s['edits']}
         for choice in choices:
-            if choice.get('editId') not in all_edits or choice.get('decision') not in {'accept','ignore','flag'}: raise ValueError('校对操作无效')
+            if choice.get('editId') not in all_edits or choice.get('decision') not in {'accept','ignore','flag','keepOriginal'}: raise ValueError('校对操作无效')
             span,edit=all_edits[choice['editId']]; key=span['segmentId']
+            if choice['decision']=='keepOriginal' and (not finish_selected or edit['kind']=='待确认'
+                    or edit.get('separateReview') or edit['before']==edit['after']
+                    or any(e['id']!=edit['id'] and e['state'] in ('flagged','pending') for e in span['edits'])):
+                raise ValueError('只能逐句确认仅剩一条明确建议的原文')
+            if finish_selected and (edit['state']!='pending' or store.exists('segments',key)['reviewed']):raise ValueError('该段已处理，请刷新校对结果')
             stale=span['stale'] or versions.get(key)!=span['expectedVersion']
             if stale and (choice.get('decision')!='ignore' or edit['state']!='flagged'): raise ValueError('文字或参考资料已修改，请保存并重新预校对')
             if stale:
@@ -408,7 +642,7 @@ def dispatch(store, method, p):
                 # it never edits the segment text.
                 store.db.execute("UPDATE proofread_edits SET state='ignored' WHERE id=?",(choice['editId'],))
                 continue
-            state={'accept':'accepted','ignore':'ignored','flag':'flagged'}[choice['decision']]
+            state={'accept':'accepted','ignore':'ignored','keepOriginal':'ignored','flag':'flagged'}[choice['decision']]
             if state=='accepted' and edit['kind']=='待确认' or state=='flagged' and edit['kind']!='待确认': raise ValueError('待确认内容应标记或忽略')
             if edit['state']!='pending' and edit['state']!=state and not (edit['state']=='flagged' and state=='ignored'): raise ValueError('这条建议已处理，请重新预校对以调整')
             if edit['state']=='pending' and state=='flagged':new_flags.add(key)
@@ -416,22 +650,17 @@ def dispatch(store, method, p):
         with store.db:
             for choice in choices:
                 store.db.execute('UPDATE proofread_edits SET state=? WHERE id=?',(all_edits[choice['editId']][1]['state'],choice['editId']))
-            changed=[]
-            for key,span in edited.items():
-                text=rendered(span['baseText'],span['edits']);current=store.exists('segments',key)
-                pending=any(e['state']=='pending' for e in span['edits'])
-                flagged=any(e['state']=='flagged' for e in span['edits'])
-                # A person resolved every suggestion for this line; accepting or
-                # ignoring is the confirmation, so it leaves the to-do list.
-                reviewed=1 if confirm and not pending and not flagged else 0
-                if text!=current['text'] or key in new_flags:
-                    changed.append(key)
-                    store.db.execute('UPDATE segments SET text=?,version=version+1,reviewed=? WHERE id=?',(text,reviewed,key))
-                    store.db.execute('UPDATE proofread_reviews SET version=version+1 WHERE job_id=? AND segment_id=?',(item['id'],key))
-                elif reviewed and not current['reviewed']:
-                    store.db.execute('UPDATE segments SET reviewed=1 WHERE id=?',(key,))
-            invalidate(store,changed)
-            if changed: store.db.execute("UPDATE materials SET status='review' WHERE id=?",(snap['materialId'],))
+            # Ordinary batch decisions are never whole-line confirmations.
+            if finish_selected:
+                for key,span in edited.items():
+                    value=rendered(span['baseText'],span['edits'])
+                    if not value.strip() or '〔?〕' in value or '待确认' in value:raise ValueError('该段还有疑点，不能整段确认')
+            write_review_spans(store, item['id'], snap['materialId'], edited, confirm=finish_selected, new_flags=new_flags)
+            if finish_selected:
+                for key,span in edited.items():
+                    if not any(e['state'] in {'pending','flagged'} for e in span['edits']):
+                        store.db.execute("INSERT OR REPLACE INTO segment_review_mode VALUES(?,'manual')",(key,))
+                store.db.execute("UPDATE materials SET status='confirmed' WHERE id=? AND NOT EXISTS(SELECT 1 FROM segments WHERE material_id=? AND active=1 AND reviewed=0)",(snap['materialId'],snap['materialId']))
         pipeline_store.after_review(store,snap['materialId'])
         return listing(store,snap['materialId'])
     if method=='review.group_sections':
@@ -440,112 +669,8 @@ def dispatch(store, method, p):
         # otherwise fall back to pause/transition heuristics.
         result=store.transcript_sections.group_by_syllabus(store,material['id'],p.get('textbookMaterialId'))
         return result if result.get('source')=='syllabus' else store.transcript_sections.group(store,material['id'])
-    if method=='review.auto_decide':
-        material=store.exists('materials',p['materialId'])
-        item=None
-        for row in store.rows("SELECT * FROM cloud_jobs WHERE action='proofread' AND adopted=1 ORDER BY created DESC"):
-            try: snap=json.loads(row['snapshot'])
-            except (TypeError,ValueError): continue
-            if snap.get('materialId')==material['id']: item=row;break
-        if not item: return dict(accepted=0,pending=0)
-        accepted=pending=ignored=0;ceiling=0
-        with store.db:
-            rows=store.rows("SELECT * FROM proofread_edits WHERE job_id=? AND state='pending'",(item['id'],))
-            details={}
-            for edit in rows:
-                try: detail=json.loads(edit['detail'])
-                except (TypeError,ValueError): pending+=1;continue
-                details[edit['id']]=detail
-                # Deterministic wording/punctuation edits are safe to apply
-                # automatically; factual or uncertain edits stay for a person.
-                reason=detail.get('reason') or ''
-                fallback=any(mark in reason for mark in ('本批校对结果未完整返回','校对建议格式不完整','AI 的建议没有准确引用','本段有 ','AI 没有提供可核查的资料出处','所引资料中没有找到建议术语','原文暂不修改'))
-                if fallback:
-                    store.db.execute("UPDATE proofread_edits SET state='ignored' WHERE id=?",(edit['id'],))
-                    ignored+=1
-                elif detail.get('confidence')=='较确定' and detail.get('kind')!='待确认' and detail.get('after')!=detail.get('before'):
-                    store.db.execute("UPDATE proofread_edits SET state='accepted' WHERE id=?",(edit['id'],))
-                    accepted+=1
-                else:
-                    pending+=1
-            # Keep the human load bounded: at most ~15% of lines may still be
-            # waiting for a person (about 1.4x the previous manual load). Only
-            # wording/punctuation/formula edits are auto-accepted for this cap;
-            # factual "待确认" edits are never swallowed.
-            total=store.db.execute("SELECT COUNT(*) FROM segments WHERE material_id=? AND active=1 AND TRIM(COALESCE(text,''))<>''",(material['id'],)).fetchone()[0]
-            waiting={edit['segment_id'] for edit in rows if edit['id'] in details and details[edit['id']].get('kind')!='待确认' and details[edit['id']].get('after')!=details[edit['id']].get('before')}
-            ceiling=max(20,int(total*.15))
-            if len(waiting)>ceiling:
-                for edit in rows:
-                    if len(waiting)<=ceiling: break
-                    detail=details.get(edit['id'])
-                    if not detail or detail.get('kind')=='待确认' or detail.get('after')==detail.get('before'): continue
-                    store.db.execute("UPDATE proofread_edits SET state='accepted' WHERE id=?",(edit['id'],))
-                    waiting.discard(edit['segment_id']);accepted+=1;pending=max(0,pending-1)
-        return dict(accepted=accepted,pending=pending,ignored=ignored,ceiling=ceiling)
-
-    if method=='review.auto_apply':
-        # Apply only what is safe without asking: pure "this may be wrong"
-        # flags are retired, wording/punctuation edits are applied, and a
-        # terminology change is applied only when its cited reference contains
-        # the proposed term. Factual doubts stay pending.
-        material=store.exists('materials',p['materialId'])
-        item=None
-        for row in store.rows("SELECT * FROM cloud_jobs WHERE action='proofread' AND adopted=1 ORDER BY created DESC"):
-            try: snap=json.loads(row['snapshot'])
-            except (TypeError,ValueError): continue
-            if snap.get('materialId')==material['id']: item=row;break
-        if not item: return dict(accepted=0,ignored=0,pending=0,changed=0)
-        snapshot=json.loads(item['snapshot'])
-        sources={e['id']:str(e.get('text') or '') for e in snapshot.get('evidence',[])+snapshot.get('referenceEvidence',[])}
-        normalize=lambda value: ''.join(str(value or '').split()).casefold()
-        rows=store.rows("SELECT * FROM proofread_edits WHERE job_id=? AND state='pending'",(item['id'],))
-        accepted=ignored=pending=0
-        accepted_segments=set()
-        with store.db:
-            for edit in rows:
-                try: detail=json.loads(edit['detail'])
-                except (TypeError,ValueError): pending+=1;continue
-                before=str(detail.get('before') or '');after=str(detail.get('after') or '')
-                kind=detail.get('kind');reason=str(detail.get('reason') or '')
-                fallback=any(mark in reason for mark in ('本批校对结果未完整返回','校对建议格式不完整','AI 的建议没有准确引用','本段有 ','AI 没有提供可核查的资料出处','所引资料中没有找到建议术语','原文暂不修改'))
-                pure=kind=='待确认' and after==before and not detail.get('suggestedAfter')
-                safe_text=kind in {'文字','标点'} and after!=before and not pipeline_store.protected_math_change(before,after)
-                source_ids=[x for x in (detail.get('sourceIds') or []) if isinstance(x,str)]
-                term_ok=kind=='术语' and after!=before and any(normalize(after) in normalize(sources.get(sid,'')) for sid in source_ids)
-                confident=detail.get('confidence')=='较确定' and kind!='待确认' and after!=before and not pipeline_store.protected_math_change(before,after)
-                if fallback or pure:
-                    store.db.execute("UPDATE proofread_edits SET state='ignored' WHERE id=?",(edit['id'],));ignored+=1
-                elif safe_text or term_ok or confident:
-                    store.db.execute("UPDATE proofread_edits SET state='accepted' WHERE id=?",(edit['id'],));accepted+=1;accepted_segments.add(edit['segment_id'])
-                else:
-                    pending+=1
-            changed=[]
-            for segment_id in accepted_segments:
-                review=store.db.execute('SELECT * FROM proofread_reviews WHERE job_id=? AND segment_id=?',(item['id'],segment_id)).fetchone()
-                if not review: continue
-                raw=store.rows("SELECT * FROM proofread_edits WHERE job_id=? AND segment_id=? ORDER BY rowid",(item['id'],segment_id))
-                edits=[{**json.loads(row['detail']),'state':row['state']} for row in raw]
-                base=review['base_text'];current=store.exists('segments',segment_id)
-                variants=(rendered(base,[dict(e) for e in edits]),rendered(base,[dict(e) for e in edits],include_flags=True))
-                if current['text'] not in variants and current['text']!=base: continue
-                text=rendered(base,edits)
-                if text==current['text']: continue
-                remaining=any(e['state']=='pending' for e in edits)
-                store.db.execute('UPDATE segments SET text=?,version=version+1,reviewed=? WHERE id=?',(text,0 if remaining else 1,segment_id))
-                store.db.execute('UPDATE proofread_reviews SET version=version+1 WHERE job_id=? AND segment_id=?',(item['id'],segment_id))
-                changed.append(segment_id)
-            invalidate(store,changed)
-            if changed: store.db.execute("UPDATE materials SET status='review' WHERE id=?",(material['id'],))
-            pending_left=store.db.execute("SELECT COUNT(*) FROM proofread_edits WHERE job_id=? AND state='pending'",(item['id'],)).fetchone()[0]
-            unreviewed=store.db.execute("SELECT COUNT(*) FROM segments WHERE material_id=? AND active=1 AND reviewed=0 AND TRIM(COALESCE(text,''))<>''",(material['id'],)).fetchone()[0]
-            applied_total=store.db.execute("SELECT COUNT(*) FROM proofread_edits WHERE job_id=? AND state='accepted'",(item['id'],)).fetchone()[0]
-            state='awaiting_review' if pending_left or unreviewed else 'ready'
-            store.db.execute('''INSERT INTO material_pipeline(material_id,state,proof_job,applied,error,updated) VALUES(?,?,?,?,NULL,?)
-                ON CONFLICT(material_id) DO UPDATE SET state=excluded.state,proof_job=excluded.proof_job,applied=excluded.applied,error=NULL,updated=excluded.updated''',
-                (material['id'],state,item['id'],applied_total,pipeline_store.stamp()))
-        if changed: pipeline_store.after_review(store,material['id'])
-        return dict(accepted=accepted,ignored=ignored,pending=pending,changed=len(changed))
+    if method in {'review.auto_decide', 'review.auto_apply'}:
+        return automatic_review(store, p['materialId'], finalize=method=='review.auto_apply')
 
     if method=='review.normalize_segments':
         # A rewrite that only removes spoken fillers keeps the segment confirmed:
@@ -555,13 +680,23 @@ def dispatch(store, method, p):
         items=p.get('items')
         confirm_clean=p.get('confirmClean') is True
         if not isinstance(items,list) or len(items)>5000 or (not items and not confirm_clean): raise ValueError('整理结果无效')
+        review = listing(store, material['id'])
+        spans = (review or {}).get('segments', [])
+        unresolved = {span['segmentId'] for span in spans if not span['stale']
+                      and any(e['state'] in {'pending', 'flagged'} for e in span['edits'])}
+        blocked = unresolved | {span['segmentId'] for span in spans if span['stale']}
         changed=[]
         with store.db:
+            if confirm_clean:
+                # Older cleanup passes could confirm a line with pending edits.
+                store.db.executemany("UPDATE segments SET reviewed=0 WHERE id=? AND reviewed=1 AND id IN (SELECT segment_id FROM segment_review_mode WHERE mode='automatic')",
+                                     [(key,) for key in unresolved])
             for item in items:
                 if not isinstance(item,dict): raise ValueError('整理结果无效')
                 try: segment=store.exists('segments',item.get('segmentId'))
                 except ValueError: continue
                 if segment['material_id']!=material['id'] or not segment['active']: raise ValueError('整理结果与资料不一致')
+                if segment['id'] in blocked: continue
                 text=item.get('text') if isinstance(item.get('text'),str) else ''
                 if not text.strip() or len(text)>500000 or text==segment['text']: continue
                 # A line the cleanup could not read stays unconfirmed even if it
@@ -576,19 +711,15 @@ def dispatch(store, method, p):
             confirmed=0
             if confirm_clean:
                 for row in store.rows('SELECT id,text FROM segments WHERE material_id=? AND active=1 AND reviewed=0',(material['id'],)):
-                    if '〔?〕' in (row['text'] or ''): continue
+                    if row['id'] in blocked or not (row['text'] or '').strip() or '〔?〕' in row['text']: continue
                     store.db.execute('UPDATE segments SET reviewed=1 WHERE id=?',(row['id'],))
                     store.db.execute("INSERT OR REPLACE INTO segment_review_mode VALUES(?,'automatic')",(row['id'],))
                     confirmed+=1
             pending=store.db.execute('SELECT 1 FROM segments WHERE material_id=? AND active=1 AND reviewed=0 LIMIT 1',(material['id'],)).fetchone()
-            pending_edits=store.db.execute('''SELECT 1 FROM proofread_edits e
-                JOIN proofread_reviews r ON r.job_id=e.job_id AND r.segment_id=e.segment_id
-                JOIN segments s ON s.id=e.segment_id
-                WHERE s.material_id=? AND e.state='pending' LIMIT 1''',(material['id'],)).fetchone()
-            if confirm_clean and not pending and not pending_edits:
+            if confirm_clean and not pending and not unresolved:
                 store.db.execute("UPDATE materials SET status='ready' WHERE id=?",(material['id'],))
                 store.db.execute("UPDATE material_pipeline SET state='ready',error=NULL,updated=? WHERE material_id=?",(pipeline_store.stamp(),material['id']))
-            elif pending: store.db.execute("UPDATE materials SET status='review' WHERE id=?",(material['id'],))
+            elif pending or unresolved: store.db.execute("UPDATE materials SET status='review' WHERE id=?",(material['id'],))
             elif (changed or confirmed): store.db.execute("UPDATE materials SET status='ready' WHERE id=?",(material['id'],))
         pipeline_store.after_review(store,material['id'])
         return dict(changed=len(changed),confirmed=confirmed,lessonId=material['lesson_id'])

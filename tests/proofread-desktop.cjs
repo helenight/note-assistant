@@ -38,6 +38,10 @@ async function mock(){await app.evaluate(()=>{
       if(globalThis.__hold)await new Promise(resolve=>globalThis.__release=resolve);
       let result;
       if(text.includes('\n待校对片段：\n')){const parts=JSON.parse(text.split('\n待校对片段：\n')[1]);result={parts:parts.map(p=>({partId:p.partId,edits:p.text.includes('神经调结')?[{before:'神经调结',after:'神经调节',occurrence:1,reason:'错字建议，请回听确认',kind:'文字',confidence:'较确定',sourceIds:[]}]:[{before:'数值',after:'数值',occurrence:1,reason:'机制数值没有明确，需要回听',kind:'待确认',confidence:'需确认',sourceIds:[]}]}))};}
+      else if(body.messages[0].content.includes('独立核对课堂转写')){
+        const {items}=JSON.parse(text);
+        result={decisions:items.map(p=>({segmentId:p.segmentId,editId:p.editId,replacement:p.before,reason:'模拟分歧，请回听',evidence:[]}))};
+      }
       else if(text.includes('\n待整理片段：\n')){const parts=JSON.parse(text.split('\n待整理片段：\n')[1]);result={parts:parts.map(p=>({partId:p.partId,text:'知识点\n• '+p.text}))};}
       else if(text.includes('返回 JSON {"throughLine"')){result={throughLine:'神经调节传递信息',bigQuestion:'神经调节如何完成？',questionChain:[],notes:[{key:'n1',title:'神经调节',objective:'理解神经调节传递信息的过程',kind:'概念',sourceIds:['u1']}],omissions:[]};}
       else if(text.includes('返回 JSON {"nodes"')){const notes=(text.match(/"key":"(n\d+)"/g)||[]).map(match=>JSON.parse('{'+match+'}'));result={nodes:(notes.length?notes:[{key:'n1'}]).map(note=>({key:note.key,points:['神经调节传递信息'],relations:[]})),comparisons:[]};}
@@ -65,9 +69,48 @@ async function mock(){await app.evaluate(()=>{
   await page.getByRole('button',{name:'设置',exact:true}).click();await page.getByLabel('API 密钥',{exact:true}).fill('offline-proofread-fixture-key');await page.getByRole('button',{name:'保存设置',exact:true}).click();await mock();
   await reviewTools(page);await page.getByRole('button',{name:'开始 AI 预校对',exact:true}).click();let dialog=page.getByRole('dialog',{name:'AI 文字预校对',exact:true});await dialog.getByRole('button',{name:'发送资料并开始',exact:true}).click();await wait(()=>app.evaluate(()=>typeof globalThis.__release==='function'));await dialog.getByRole('progressbar',{name:'AI 处理阶段'}).waitFor();await wait(async()=>await dialog.getByRole('progressbar').getAttribute('aria-valuenow')==='1');await page.screenshot({path:path.join(output,'proofread-progress.png')});await dialog.getByRole('button',{name:'关闭',exact:true}).click();await page.getByLabel('AI 任务状态').getByRole('progressbar',{name:'AI 处理阶段'}).waitFor();check('AI预校对有阶段和等待时间，关闭弹窗后仍可见后台进度');
   await app.evaluate(()=>{globalThis.__hold=false;globalThis.__release();});await wait(async()=>(await request('cloud.list'))[0].status==='completed');await page.getByRole('button',{name:'设置',exact:true}).click();await page.locator('.job-entry').getByRole('button',{name:'AI 文字预校对',exact:false}).click();await dialog.getByRole('button',{name:'采用建议，进入校对',exact:true}).waitFor();assert.equal(await dialog.locator('del').first().textContent(),'神经调结');assert.equal(await dialog.locator('ins').first().textContent(),'神经调节');assert.equal(await dialog.getByRole('progressbar').getAttribute('aria-valuenow'),'4');await page.screenshot({path:path.join(output,'proofread-draft.png')});await dialog.getByRole('button',{name:'采用建议，进入校对',exact:true}).click();await page.locator('.proofread-suggestions').first().waitFor();assert.equal((await textMaterial()).segments[0].text,text.segments[0].text);await page.getByRole('button',{name:'确认整份文字片段',exact:true}).click();await page.getByRole('alert').getByText('请先接受、忽略或标记未处理的 AI 校对建议，再确认文字',{exact:true}).waitFor();check('原文删除线与蓝色建议同时展示，采用建议不替换正文，未处理建议阻止确认');
+  const assist=page.getByRole('region',{name:'校对减负'});
+  const calls=await app.evaluate(()=>globalThis.__calls.length);
+  await assist.getByRole('button',{name:'免费筛查'}).click();
+  await assist.getByText(/无需付费复核/).waitFor();
+  assert.equal(await assist.getByRole('button',{name:/预览费用/}).count(),0);
+  assert.equal(await app.evaluate(()=>globalThis.__calls.length),calls);
+  await assist.getByText(/核对并保留原文（1 段）/).click();
+  const warning=assist.getByRole('checkbox',{name:/已核对原文/});
+  assert.equal(await warning.isChecked(),false);
+  await warning.check();
+  await assist.getByRole('button',{name:'保留原文并确认已选 1 段'}).waitFor();
+  await warning.uncheck();
+  await assist.getByText(/核对并保留原文（1 段）/).click();
+  assert.equal((await textMaterial()).segments[0].text,text.segments[0].text);
+  check('免费筛查不发送资料、无可完成候选不报价，原文核对默认不选');
+  const quick=assist.locator('.assist-quick').filter({hasText:'单条建议逐句对照'});
+  await quick.locator('summary').click();
+  await quick.locator('input').first().check();
+  await assist.getByRole('button',{name:'采用并确认已选 1 段'}).waitFor();
+  await quick.getByLabel('保留原文',{exact:true}).first().check();
+  assert.equal(await quick.locator('input').first().isChecked(),false);
+  await assist.getByRole('button',{name:'确认已选 1 段（采用 0，保留 1）'}).waitFor();
+  assert.ok((await quick.locator('input').first().boundingBox()).width>=16);
+  await quick.locator('label').first().scrollIntoViewIfNeeded();
+  await assist.screenshot({path:path.join(output,'review-assist.png')});
+  await assist.getByRole('button',{name:'清空选择'}).click();
+  await quick.locator('summary').click();
+  await assist.getByRole('button',{name:'收起',exact:true}).click();
+  check('新版快速校对可预览，逐句对照可勾选和取消，不提前改写');
   await page.getByRole('button',{name:'接受较确定建议（1）',exact:true}).click();await wait(async()=>(await textMaterial()).segments[0].text==='神经调节传递信息。');await page.getByRole('button',{name:'标记待确认',exact:true}).click();await wait(async()=>{const r=await request('proofread.list',{materialId:(await textMaterial()).id});return r.segments.some(s=>s.edits.some(e=>e.state==='flagged'));});await page.getByRole('button',{name:'确认整份文字片段',exact:true}).click();await wait(async()=>(await textMaterial()).status==='confirmed');const corrected=(await textMaterial());assert.equal(corrected.segments[0].original,text.segments[0].original);assert.equal(corrected.segments[0].start,.15);assert.equal(corrected.segments[1].end,1.65);await page.screenshot({path:path.join(output,'proofread-accepted.png')});check('批量接受明确建议、人工标记疑点，再整份确认；原文和精确时间保持');
   await page.locator('.slide-review-row').first().getByText('设置起止时间',{exact:true}).click();await page.getByLabel(text.segments[0].page+' 开始时间',{exact:true}).fill('00:00.200');await page.getByLabel(text.segments[0].page+' 结束时间',{exact:true}).fill('00:00.550');await page.locator('.slide-review-row').first().getByRole('button',{name:'保存时间',exact:true}).click();await wait(async()=>(await textMaterial()).segments[0].start===.2);check('每段起止时间可手动调整，作为本机对齐信息保存');
-  await page.getByRole('button',{name:'详细笔记',exact:true}).click();await page.getByRole('button',{name:'生成详细笔记与摘要',exact:true}).click();await wait(async()=>(await request('cloud.list')).some(j=>j.action==='notes'&&j.status==='completed'),60000);await page.getByRole('button',{name:'设置',exact:true}).click();await page.locator('.job-entry').getByRole('button',{name:'详细笔记与摘要',exact:false}).click();dialog=page.getByRole('dialog',{name:'详细笔记与摘要',exact:true});await dialog.getByRole('button',{name:'采用这份草稿',exact:true}).click();await wait(async()=>(await data()).blocks.length===1);assert(JSON.stringify((await data()).blocks[0].content).includes('神经调节'));assert(!JSON.stringify((await data()).blocks[0].content).includes('神经调结'));check('后续笔记依据已接受并确认的正文生成，文字路径没有调用语音服务');assert((await app.evaluate(()=>globalThis.__calls)).every(url=>url.endsWith('/chat/completions')));
+  await page.getByRole('button',{name:'笔记',exact:true}).click();
+  await page.getByRole('button',{name:'生成详细笔记与摘要',exact:true}).click();
+  dialog=page.getByRole('dialog',{name:'详细笔记与摘要',exact:true});
+  await dialog.getByRole('button',{name:'发送资料并开始',exact:true}).click();
+  await dialog.getByRole('button',{name:'关闭',exact:true}).first().click();
+  await wait(async()=>{
+    const job=(await request('cloud.list')).find(j=>j.action==='notes');
+    if(job&&['failed','unknown'].includes(job.status))throw new Error(job.error);
+    return job?.status==='completed'&&(await data()).blocks.length===1;
+  },60000);
+  assert(JSON.stringify((await data()).blocks[0].content).includes('神经调节'));assert(!JSON.stringify((await data()).blocks[0].content).includes('神经调结'));check('后续笔记依据已接受并确认的正文生成，文字路径没有调用语音服务');assert((await app.evaluate(()=>globalThis.__calls)).every(url=>url.endsWith('/chat/completions')));
   await page.getByRole('button',{name:'资料校对',exact:true}).click();await page.getByLabel('选择校对资料',{exact:true}).selectOption(text.id);await reviewTools(page);await page.getByRole('button',{name:'重新转写录音',exact:true}).click();dialog=page.getByRole('dialog',{name:'录音转写',exact:true});await dialog.getByRole('button',{name:'发送资料并开始',exact:true}).click();await dialog.getByRole('button',{name:'采用结果，进入校对',exact:true}).click();await wait(async()=>(await textMaterial()).segments.length>0);
   // ASR keeps each sentence as a time span for short recordings too.
   assert.equal((await textMaterial()).segments.length,2);await page.locator('.slide-edit textarea').first().fill('第一段人工批量修改。');await page.locator('.slide-edit textarea').nth(1).fill('第二段人工批量修改。');await page.getByRole('button',{name:'确认整份文字片段',exact:true}).click();await wait(async()=>(await textMaterial()).status==='confirmed');assert.equal((await textMaterial()).segments[1].start,1);check('录音转写支持逐段批量修改和一次确认，各段对应精确录音时间');

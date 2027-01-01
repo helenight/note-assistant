@@ -7,9 +7,11 @@ const MAX_TERMS = 8;
 function unique(values) { return [...new Set(values)]; }
 
 function latinTerms(text) {
-  const found = String(text || '').match(/[A-Za-z][A-Za-z0-9-]{2,}/g) || [];
+  // A hyphen joining Latin and Chinese text is a separator, not part of
+  // the name. Keep internal hyphens (IL-2, HLA-B27) for evidence checks.
+  const found = String(text || '').match(/[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*/g) || [];
   return unique(found.filter(term =>
-    !isEvidenceId(term) &&                   // bare source ids are stripped elsewhere
+    term.length >= 3 && !isEvidenceId(term) &&
     (/\d/.test(term) ||                      // HSP70, IRE1, ATF6, Sar1, Sec19
     (term.length >= 4 && /^[A-Z][A-Z0-9-]*$/.test(term))) // PERK, SNARE, mTOR
   ));
@@ -58,10 +60,11 @@ function apply(cards, evidenceById, {glossary = new Set()} = {}) {
   const report = [];
   for (const card of cards) {
     card.text = stripInlineIds(card.text);
+    if (card.expandedDetails) card.expandedDetails = stripInlineIds(card.expandedDetails);
     const ids = Array.isArray(card.sourceIds) ? card.sourceIds : [];
     const evidence = ids.map(id => evidenceById.get ? evidenceById.get(id) : evidenceById[id]).filter(text => typeof text === 'string' && text.trim());
     if (!evidence.length) continue;
-    const terms = unsupported(card.text, evidence, glossary);
+    const terms = unsupported([card.text, card.expandedDetails].join('\n'), evidence, glossary);
     if (!terms.length) continue;
     flagged++;
     card.termChecks = { version, unverified: terms };

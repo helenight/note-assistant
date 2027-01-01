@@ -113,10 +113,14 @@ def _pages(s, lesson_id):
     for material in s.rows('''SELECT * FROM materials WHERE lesson_id=?
         AND kind IN ('pdf','slides','image')
         AND id NOT IN (SELECT id FROM deleted_records WHERE table_name='materials')''', (lesson_id,)):
-        if s.material_roles.purpose(s, material).get('contentAuthority') != 'courseware':
+        purpose = s.material_roles.purpose(s, material)
+        if purpose.get('contentAuthority') != 'courseware' or not any(
+                purpose['use'].get(k) for k in ('figures', 'tables')):
             continue
         for row in s.rows('''SELECT id,page,text FROM segments WHERE material_id=? AND active=1
             AND TRIM(COALESCE(text,''))<>'' ORDER BY position''', (material['id'],)):
+            if not s.cloud_store.segment_in_scope(row, purpose):
+                continue
             titles = _titles(row['text'])
             title = (titles or [row['page']])[0]
             # Course overview pages list every topic; they match almost any
@@ -193,6 +197,38 @@ def _overlap(query, page):
     return len(left & right)
 
 
+def _topic_hits(subject, page):
+    # Exact mixed-script labels can disappear from the Chinese bigram index.
+    anchors = [t for t in re.split(r'[与及、的和]', subject) if len(t) >= 3]
+    return max((page['text'].count(t) for t in anchors), default=0)
+
+
+def _different_subject(text, page, hits=0):
+    """Reject a dominant slide subject absent from the card, even when the
+    two subjects share a process or property. A paired quotation still wins."""
+    title = page['title']
+    body = page['text']
+    terms = syllabus._terms(title)
+    shared = max((body.count(t) for t in terms if t in text), default=0)
+    absent = max((body.count(t) for t in terms if t not in text), default=0)
+    return absent >= 4 and absent > 2 * max(shared, hits)
+
+
+def _card_query(s, block):
+    doc = json.loads(block['content'])
+    # Exclude quotations, recall prompts and related cards from the query.
+    nodes = [n for n in doc.get('content', []) if n.get('type') not in ('noteDetails', 'noteFigure')]
+    terms = set()
+    for node in nodes:
+        if node.get('attrs', {}).get('field') == 'terms':
+            for entry in re.split('[|｜]', s.document_text(node)):
+                term = re.split('[（(]', entry)[0].strip()
+                if len(term) >= 3:
+                    terms.add(term)
+    headings = [_norm(s.document_text(n)) for n in nodes if n.get('type') == 'heading']
+    return '\n'.join(s.document_text(n) for n in nodes).strip(), terms, headings
+
+
 def _passes(score, strength, overlap, page):
     if page.get('overview') and strength < 1.2:
         return False
@@ -262,6 +298,8 @@ def _rank(pages, query, subject, limit=8):
         page = pages[index]
         strength, title = _strength(subject, page)
         overlap = _overlap(query, page)
+        if not page.get('overview') and overlap >= 4 and _topic_hits(subject, page) >= 2:
+            similarity = max(.65, similarity)
         if not _passes(similarity, strength, overlap, page):
             continue
         scored.append((similarity + 4 * strength, similarity, strength, index, title, overlap))
@@ -287,9 +325,31 @@ def _unit_text(s, ids):
         f'SELECT text FROM segments WHERE id IN ({marks}) ORDER BY position', tuple(ids)))
 
 
+def checked_pages(s, lesson_id):
+    """Look up paired quotations from the edition that owns each card."""
+    result = {}
+    jobs = {}
+    for row in s.rows('SELECT block_id,job_id FROM generated_blocks WHERE lesson_id=?', (lesson_id,)):
+        job_id = row['job_id']
+        if job_id not in jobs:
+            job = s.db.execute("SELECT snapshot,result FROM cloud_jobs WHERE id=? AND target=? AND action='notes'",
+                               (job_id,lesson_id)).fetchone()
+            if not job:
+                jobs[job_id] = {}
+                continue
+            keys = json.loads(job['snapshot']).get('generatedBlockIds', [])
+            blocks = json.loads(job['result'] or '{}').get('blocks', [])
+            jobs[job_id] = dict(zip(keys,blocks)) if len(keys) == len(blocks) else {}
+        block = jobs[job_id].get(row['block_id'], {})
+        result[row['block_id']] = block.get('checks') or []
+    return result
+
+
 def build(s, lesson_id, overwrite=False):
     """Create or refresh links for every card in the lesson. Local only."""
     pages = _pages(s, lesson_id)
+    by_page = {p['segmentId']:p for p in pages}
+    checks = checked_pages(s, lesson_id)
     blocks = s.rows('''SELECT * FROM blocks WHERE lesson_id=?
         AND id NOT IN (SELECT id FROM deleted_records WHERE table_name='blocks')''', (lesson_id,))
     built = 0
@@ -303,24 +363,45 @@ def build(s, lesson_id, overwrite=False):
             if old and old['manual'] and not overwrite:
                 continue
             ids, label = unit_segments(s, block)
-            cited = merge_ranges(_times(s, [item.get('segmentId') for item in json.loads(block.get('sources') or '[]')]))
+            cited_ids = [item.get('segmentId') for item in json.loads(block.get('sources') or '[]')]
+            cited = merge_ranges(_times(s, cited_ids))
             ranges = merge_ranges(_times(s, ids)) or cited
-            text = _unit_text(s, ids)[:3000]
-            subject = _norm(block['title'].split('/')[-1])
-            query = block['title'] + '\n' + text
-            text_rank = _rank(pages, query, subject)
+            # Section labels can span unrelated topics. They widen playback
+            # ranges, but must not supply keywords for the illustration.
+            card, terms, headings = _card_query(s, block)
+            text = card or _unit_text(s, cited_ids)
+            subject = _norm(block['title'].split(' / ')[-1])
+            query = block['title'] + '\n' + text[:3000]
+            text_rank = _rank(pages, query, subject, limit=16)
             semantic = _semantic_rank(s, pages, query, subject) or []
             candidates = []
-            seen_ids, seen_titles = set(), set()
+            seen_ids = set()
             for item in semantic + text_rank:
-                title_key = _norm(item.get('title') or '')
-                if item['segmentId'] in seen_ids or (title_key and title_key in seen_titles):
+                page = by_page[item['segmentId']]
+                hits = _topic_hits(subject, page)
+                if item['segmentId'] in seen_ids or _different_subject(query, page, hits):
+                    continue
+                if terms and not hits and item['strength'] < .8 and not any(t in page['text'] for t in terms):
                     continue
                 seen_ids.add(item['segmentId'])
-                if title_key:
-                    seen_titles.add(title_key)
                 candidates.append(item)
-            candidates.sort(key=lambda item: (-(item.get('strength') or 0), -(item.get('overlap') or 0), -(item.get('score') or 0)))
+            # Prefer exact phrases from a multi-part card title to generic
+            # shared vocabulary (e.g. assembly, structure or polarity).
+            def relevance(item):
+                page = by_page[item['segmentId']]
+                hits = _topic_hits(subject, page)
+                named = sum(min(3, page['text'].count(t)) for t in terms)
+                heading = _norm(page['title'])
+                exact_heading = 3 <= len(heading) <= 24 and any(heading in h for h in headings)
+                score = (item['strength'] + min(4, hits) * .22 + min(50, item['overlap']) / 45
+                         + min(6, named) * .1 + (.6 if exact_heading else 0))
+                return score, item['overlap'], item['score']
+            candidates.sort(key=relevance, reverse=True)
+            # Prefer the most relevant occurrence of a repeated slide heading.
+            unique = {}
+            for item in candidates:
+                unique.setdefault(_norm(item.get('title')) or item['segmentId'], item)
+            candidates = list(unique.values())
             primary = next((item for item in candidates if (item.get('strength') or 0) >= 1.0 or (item.get('overlap') or 0) >= 3), None)
             if primary:
                 secondary = [item for item in candidates if item is not primary and (item.get('overlap') or 0) >= 2 and (item.get('score') or 0) >= .55][:2]
@@ -329,6 +410,20 @@ def build(s, lesson_id, overwrite=False):
                 chosen = [primary] + secondary
             else:
                 chosen = []
+            # A verified page quotation outranks a guess from the card title.
+            # Manual links were skipped above. Never link a deleted, excluded
+            # or changed excerpt, or a page from a different lesson.
+            paired = {}
+            for check in checks.get(block['id'], []):
+                page = by_page.get(check.get('pageId'))
+                if not page or check.get('sourceId') not in ids or not check.get('pageQuote'):
+                    continue
+                if check['pageQuote'] not in s.exists('segments',page['segmentId'])['text']:
+                    continue
+                paired[page['segmentId']] = dict(segmentId=page['segmentId'], materialId=page['materialId'],
+                    page=page['page'], title=page['title'][:80], score=1, strength=1,
+                    tier='primary', method='quote')
+            chosen = (list(paired.values()) + [p for p in chosen if p['segmentId'] not in paired])[:3]
             s.db.execute('''INSERT INTO card_context(block_id,lesson_id,ranges,cited,pages,unit_label,manual,updated)
                 VALUES(?,?,?,?,?,?,0,?)
                 ON CONFLICT(block_id) DO UPDATE SET ranges=excluded.ranges,cited=excluded.cited,

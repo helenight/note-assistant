@@ -9,6 +9,15 @@ module.exports=async function firstWindow(application){
     if(Date.now()>deadline)throw new Error('打包版界面未能加载');
     await new Promise(resolve=>setTimeout(resolve,100));
   }
+  // A hidden Electron window can stop painting between Playwright screenshots.
+  // Keep packaged test windows rendering without taking keyboard focus.
+  if(process.env.NOTE_ASSISTANT_TEST_EXE){
+    await application.evaluate(({BrowserWindow})=>{
+      const window=BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().startsWith('file:'));
+      window.webContents.setBackgroundThrottling(false);
+      if(!window.isVisible())window.showInactive();
+    });
+  }
   const port=await application.evaluate(({app})=>process.getBuiltinModule('fs').readFileSync(process.getBuiltinModule('path').join(app.getPath('userData'),'DevToolsActivePort'),'utf8').split('\n')[0]);
   const browser=await chromium.connectOverCDP('http://127.0.0.1:'+port);
   const context=browser.contexts()[0];

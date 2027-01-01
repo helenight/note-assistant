@@ -110,7 +110,7 @@ function CardPageThumb({page,busy,onOpen}:{page:CardPage;busy:boolean;onOpen:(pa
   return <figure ref={figure} className="card-page-thumb">
     {state.dataUrl?<button type="button" className="thumb-open" disabled={busy} onClick={()=>void onOpen(page)} aria-label={'放大 '+page.page}><img loading="lazy" src={state.dataUrl} alt={page.page+' '+page.title}/><span>点击放大</span></button>
       :<div className="thumb-placeholder">{state.error?<span title={state.error}>无法渲染<br/><small>{page.page}</small></span>:<span>正在渲染…<br/><small>{page.page}</small></span>}</div>}
-    <figcaption>{page.page}</figcaption>
+    <figcaption>{page.page}{page.title && page.title!==page.page && <span title={page.title}>{page.title}</span>}</figcaption>
   </figure>;
 }
 export function CardPageThumbs({pages,title}:{pages:CardPage[];title:string}){

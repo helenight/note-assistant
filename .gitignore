@@ -3,6 +3,12 @@ dist/
 release/
 .venv/
 .local-data/
+tmp/
+# 本机交接约定与课程复盘仅留在本地
+/AGENTS.md
+/docs/CODEX_HANDOFF.md
+/docs/blind-review-pilot-2026-12-24.md
+/docs/review-history-2026-12-24.md
 .test-artifacts/
 .build/
 resources/python/

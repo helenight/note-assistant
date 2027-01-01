@@ -94,6 +94,8 @@ def _sections(doc):
     current = {'title': '', 'paragraphs': [], 'bullets': []}
     for node in doc.get('content', []) if isinstance(doc, dict) else []:
         kind = node.get('type')
+        if (node.get('attrs') or {}).get('field') == 'terms':
+            continue
         if kind == 'heading':
             if current['title'] or current['paragraphs'] or current['bullets']:
                 sections.append(current)
@@ -322,13 +324,17 @@ def _document_questions(doc):
         if kind == 'heading':
             collecting = _clean(_node_text(node)) == '自测'
             continue
-        if collecting and kind == 'noteDetails':
+        if collecting and kind == 'noteDetails' and node.get('attrs', {}).get('title') not in ('资料核对','资料分歧 · 不作考点'):
             values.append({'q': (node.get('attrs') or {}).get('title'), 'a': _details_text(node)})
     return _question_entries(values)
 
 
 def _structured_fields(block, doc):
     """Prefer the card's direct fields; fall back to its rich document."""
+    for child in doc.get('content', []) if isinstance(doc, dict) else []:
+        if child.get('type') == 'noteDetails' and (child.get('attrs') or {}).get('title') == '复习材料':
+            doc = {**doc, 'content': doc['content'] + child.get('content', [])}
+            break
     questions = block.get('questions')
     cues = block.get('cues')
     terms = block.get('terms')
@@ -345,7 +351,7 @@ def _prose_text(doc):
         kind = node.get('type')
         if kind in {'noteCues', 'noteDetails', 'noteFigure'}:
             continue
-        if kind in {'bulletList', 'orderedList'} and (node.get('attrs') or {}).get('field') in NON_PROSE_FIELDS:
+        if (node.get('attrs') or {}).get('field') in NON_PROSE_FIELDS:
             continue
         parts.append(_node_text(node))
     return _clean('\n'.join(parts))
@@ -392,9 +398,14 @@ def _candidates_for_block(store, block):
     def add(kind, prompt, answer, explanation, source):
         prompt = _clean(prompt)
         answer = _clean(answer)
+        if any(re.search(r'待确认|待核验|待核实', str(v)) for v in (prompt,answer,explanation,source)):
+            return
         if not prompt or not answer:
             return
         item_id = hashlib.sha1((prefix + kind + '|' + prompt).encode('utf8')).hexdigest()[:32]
+        # Clean display punctuation after computing the legacy schedule key.
+        if kind == 'cloze':
+            prompt = re.sub('。{2,}$', '。', prompt)
         result.append(dict(
             id=item_id, blockId=block['id'], kind=kind, prompt=_short(prompt, 500),
             answer=_short(answer, 800), explanation=_short(explanation or answer, 800),
@@ -534,11 +545,14 @@ def generate(store, lesson_id):
         WHERE b.lesson_id=? AND b.id NOT IN (SELECT id FROM deleted_records WHERE table_name='blocks')
         ORDER BY b.position, b.id''', (lesson_id,))
     candidates = []
-    for block in rows:
-        candidates.extend(_candidates_for_block(store, block))
+    for position, block in enumerate(rows):
+        for slot, item in enumerate(_candidates_for_block(store, block)):
+            candidates.append((slot, position, item))
     rank = {'core': 0, 'supporting': 1, 'background': 2}
-    candidates.sort(key=lambda item: (rank.get(item['importance'], 3), item['blockId'], item['kind'], len(item['prompt'])))
-    selected = candidates[:MAX_ITEMS]
+    # Give each topic a first retrieval before spending the remaining budget
+    # on a second question. UUID ordering used to omit entire topics.
+    candidates.sort(key=lambda row: (row[0], rank.get(row[2]['importance'], 3), row[1]))
+    selected = [item for _, _, item in candidates[:MAX_ITEMS]]
     if not selected:
         with store.db:
             store.db.execute('UPDATE review_items SET active=0 WHERE lesson_id=?', (lesson_id,))

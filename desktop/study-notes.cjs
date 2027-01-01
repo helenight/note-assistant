@@ -7,17 +7,24 @@
 // this module only assembles payloads and performs local, deterministic work.
 const promptContract = require('./prompt-contract.cjs');
 const coverage = require('./study-note-coverage.cjs');
+const checkpoints = require('./study-checkpoints.cjs');
+const references = require('./study-references.cjs');
 const detailGuard = require('./detail-guard.cjs');
+const reading = require('./note-reading.cjs');
 const titleQuality = require('./title-quality.cjs');
 const termGuard = require('./term-guard.cjs');
 const doubtResolver = require('./doubt-resolver.cjs');
-const cardLength = require('./card-length.cjs');
+const evidenceReview = require('./note-evidence.cjs');
+const {bilingual} = require('./note-terms.cjs');
 const cardStructure = require('./card-structure.cjs');
 const noteSummary = require('./note-summary.cjs');
 const { shortTitle } = require('./topic-title.cjs');
 
 const STUDY = promptContract.STUDY_NOTE;
-const policyVersion = 3;
+const policyVersion = 10;
+const FRAMEWORK_LIMIT = 8192;
+const CRITIC_BATCH = 6;
+const CRITIC_LIMIT = 8192;
 const routeVersion = 1;
 const VALID_KINDS = new Set(['概念', '结构', '功能', '机制', '比较', '实验', '推导', '例题', '待确认']);
 const SECTION_KINDS = new Set(STUDY.sectionKinds);
@@ -66,28 +73,34 @@ function clamp(value, max) {
 }
 
 function baseCommon(common) {
-  return promptContract.scopedCommon(String(common || promptContract.common()));
+  return promptContract.scopedCommon(String(common || promptContract.common()))
+    .replace('缺失、不清或冲突明确写“待确认”。','资料有分歧时只写可靠的共同部分，疑点只留在内部 doubts 或 checks 字段。正文、表格、摘要及自测不写校对备注，不就疑点出题。保留“尚未发现”等科学限定，不另述保留理由。');
 }
 
 function plan(snap) {
   const lecture = sourcesOf(snap);
+  const hasPages = references.indexPages(snap || {}).pages.length > 0;
+  const pageBudget = hasPages ? references.MAX_PAGES * (references.MAX_EXCERPT + 320) : 0;
   const lectureChars = lecture.reduce((sum, source) => sum + source.text.length, 0);
+  const criticBatches = Math.ceil(STUDY.limits.maxNotes / CRITIC_BATCH);
   return {
     workflow: 'study_notes_v1',
     routeVersion,
     policyVersion,
     titlePolicy: 'short',
-    stageCount: 7,
-    maxStages: 21,
+    stageCount: 9,
+    maxStages: (hasPages ? STUDY.limits.maxNotes : STUDY.limits.maxWriterCalls) + 13 + criticBatches,
     lectureChars,
     sectionLimit: 18,
     stageBudgets: [
       { role: 'outline', input: Math.max(1, lectureChars), output: 8192, thinking: 0, calls: 1 },
-      { role: 'framework', input: Math.max(1, Math.min(lectureChars, 12000)), output: 4096, thinking: 0, calls: 1 },
-      { role: 'writer', input: Math.max(1, Math.min(lectureChars, 6000)), output: 16384, thinking: 0, calls: STUDY.limits.maxWriterCalls },
-      { role: 'critic', input: Math.max(1, Math.min(lectureChars, 16000)), output: 8192, thinking: 0, calls: 1 },
-      { role: 'extras', input: Math.max(1, Math.min(lectureChars, 16000)), output: 16384, thinking: 0, calls: 3 },
-      { role: 'coverage', input: Math.max(1, Math.min(lectureChars, 16000)), output: 8192, thinking: 0, calls: 1 },
+      { role: 'framework', input: Math.max(1, Math.min(lectureChars, 12000)), output: FRAMEWORK_LIMIT, thinking: 0, calls: 1 },
+      { role: 'writer', input: Math.max(1, Math.min(lectureChars, 6000)) + pageBudget * STUDY.limits.defaultNotesPerWriter, output: 16384, thinking: 0, calls: hasPages ? STUDY.limits.maxNotes : STUDY.limits.maxWriterCalls },
+      { role: 'critic', input: Math.max(1, lectureChars) + CRITIC_BATCH * (hasPages ? 2200 + pageBudget : 1400), output: CRITIC_LIMIT, thinking: 0, calls: criticBatches },
+      { role: 'reading', input: STUDY.limits.maxNotes * 1800, output: 10000, thinking: 0, calls: 1 },
+      evidenceReview.budget,
+      { role: 'extras', input: Math.max(1, Math.min(lectureChars, 16000)), output: 16384, thinking: 0, calls: 2 },
+      { role: 'coverage', input: Math.max(1, lectureChars) + STUDY.limits.maxNotes * 400, output: 8192, thinking: 0, calls: 2 },
       { role: 'title', input: 4096, output: 4096, thinking: 0, calls: 1 },
     ],
   };
@@ -97,7 +110,7 @@ function outlineMessages(snap, common, units) {
   return promptContract.stage({
     base: baseCommon(common),
     system: STUDY.outlineSystem,
-    quality: STUDY.atomic,
+    quality: [STUDY.atomic, STUDY.focus, STUDY.coveragePoints].join('\n'),
     task: STUDY.outlineTask,
     contract: STUDY.outlineContract,
     payload: {
@@ -110,6 +123,9 @@ function outlineMessages(snap, common, units) {
         id: unit.id,
         label: unit.label,
         textbook: !!unit.textbook,
+        focus: unit.focusIds?.length ? true : undefined,
+        points: unit.points,
+        reasoning: references.reasoning.test(unit.text) || undefined,
         text: unit.text,
       })),
     },
@@ -118,15 +134,21 @@ function outlineMessages(snap, common, units) {
 
 function frameworkMessages(quote, outline, common) {
   const snap = quote.snap || {};
-  const units = quote.units || [];
-  const byId = new Map(units.flatMap(unit => unit.ids.map(id => [id, unit])));
+  const byId = new Map(sourcesOf(snap).map(source => [source.id, source.text]));
+  function excerpt(note) {
+    const parts = note.sourceIds.map(id => byId.get(id)).filter(Boolean);
+    const text = parts.join('\n');
+    if (text.length <= 600) return text;
+    const cue = parts.find(part => references.reasoning.test(part));
+    return [text.slice(0, 180), cue?.slice(0, 220) || text.slice(180, 400), text.slice(-190)].join('…');
+  }
   const notes = outline.notes.map(note => ({
     key: note.key,
     title: note.title,
     objective: note.objective,
     kind: note.kind,
     textbookSection: note.textbookSection,
-    excerpt: note.sourceIds.map(id => byId.get(id)?.text || '').join('').slice(0, 600),
+    excerpt: excerpt(note),
   }));
   return promptContract.stage({
     base: baseCommon(common),
@@ -141,17 +163,25 @@ function frameworkMessages(quote, outline, common) {
   });
 }
 
-function writerMessages(quote, cluster, common, keyPoints = {}) {
+function pageMatches(snap, cluster) {
+  const index = references.indexPages(snap);
+  const byId = new Map(sourcesOf(snap).map(source => [source.id, source.text]));
+  return new Map(cluster.map(note => [note.key, references.select(index, note,
+    note.sourceIds.map(id => byId.get(id)).filter(Boolean).join('\n'))]));
+}
+
+function writerMessages(quote, cluster, common, keyPoints = {}, matches = pageMatches(quote.snap || {}, cluster)) {
   const snap = quote.snap || {};
   const byId = new Map(sourcesOf(snap).map(source => [source.id, source]));
   const allowed = [...new Set(cluster.flatMap(note => note.sourceIds))];
   const glossary = String(quote.glossaryText || '').trim();
+  const hasRefs = cluster.some(note => matches.get(note.key)?.length);
   return promptContract.stage({
     base: baseCommon(common),
     system: STUDY.writerSystem,
-    quality: [STUDY.writerQuality, STUDY.body, glossary].filter(Boolean).join('\n'),
+    quality: [STUDY.writerQuality, STUDY.scope, STUDY.coveragePoints, STUDY.body, STUDY.detail, STUDY.reasoning, STUDY.terminology, hasRefs && STUDY.referenceRule, glossary].filter(Boolean).join('\n'),
     task: STUDY.writerTask,
-    contract: STUDY.writerContract,
+    contract: hasRefs ? STUDY.writerContract + '\n' + STUDY.checksContract : STUDY.writerContract,
     payload: {
       notes: cluster.map(note => ({
         key: note.key,
@@ -159,21 +189,37 @@ function writerMessages(quote, cluster, common, keyPoints = {}) {
         objective: note.objective,
         kind: note.kind,
         allowedSourceIds: note.sourceIds,
-        keyPoints: Array.isArray(keyPoints[note.key]) ? keyPoints[note.key].slice(0, 5) : [],
+        points: checkpoints.forIds(quote.points || [], note.sourceIds)
+          .filter(term => !quote.owners || quote.owners.get(term) === note.key),
+        coveredElsewhere: quote.owners && checkpoints.forIds(quote.points || [], note.sourceIds)
+          .filter(term => quote.owners.has(term) && quote.owners.get(term) !== note.key)
+          .map(term => ({term,primary:quote.owners.get(term)})),
+        reservedTopics: quote.reserved?.get(note.key),
+        references: hasRefs ? matches.get(note.key) : undefined,
+        keyPoints: Array.isArray(keyPoints[note.key]) ? keyPoints[note.key].slice(0, 10) : [],
       })),
-      evidence: allowed.map(id => ({ id, text: byId.get(id)?.text || '' })).filter(item => item.text),
+      retry: quote.retry || undefined,
+      otherTopics: quote.topics?.filter(n => !cluster.some(c => c.key === n.key)),
+      // A cleaned draft is not durable evidence. For page comparisons let
+      // the writer quote the exact saved transcript the worker can verify.
+      evidence: allowed.map(id => {
+        const source = byId.get(id);
+        const focus = coverage.explicitFocus(source?.originalText);
+        return { id, text: ((hasRefs || focus) && source?.originalText) || source?.text || '', focus: focus || undefined };
+      }).filter(item => item.text),
     },
   });
 }
 
 function criticMessages(quote, blocks, outline, common) {
   const snap = quote.snap || {};
+  const pages = quote.matches || pageMatches(snap, blocks);
   const byId = new Map(sourcesOf(snap).map(source => [source.id, source]));
   const ids = [...new Set(blocks.flatMap(block => block.sourceIds || []))];
   return promptContract.stage({
     base: baseCommon(common),
     system: STUDY.criticSystem,
-    quality: STUDY.coverage,
+    quality: [STUDY.reasoning, STUDY.scope].join('\n'),
     task: STUDY.criticTask,
     contract: STUDY.criticContract,
     payload: {
@@ -181,14 +227,54 @@ function criticMessages(quote, blocks, outline, common) {
         key: block.key,
         title: block.title,
         text: block.text,
+        confusion: block.confusion,
+        references: pages.get(block.key),
+        previous: quote.previous?.get(block.key),
         sourceIds: block.sourceIds,
         core: block.core || '',
+        checks: block.checks,
       })),
-      units: (quote.units || []).map(unit => ({ id: unit.id, label: unit.label, textbook: !!unit.textbook, ids: unit.ids })),
-      omissions: outline.omissions,
-      unassigned: outline.unassigned,
-      evidence: ids.map(id => ({ id, text: byId.get(id)?.text || '' })).filter(item => item.text),
+      otherTopics: outline.notes?.filter(n => !blocks.some(b => n.key === b.key)).map(({key,title}) => ({key,title})),
+      evidence: ids.map(id => ({ id, text: byId.get(id)?.text || '', reasoning: references.reasoning.test(byId.get(id)?.text) || undefined })).filter(item => item.text),
     },
+  });
+}
+
+async function reviewBatches(quote, blocks, outline, common, call, model) {
+  const out = {blocks: [], linkFixes: [], calls: 0, failed: [], applied: 0, rejected: 0, issues: 0};
+  for (let i = 0; i < blocks.length; i += CRITIC_BATCH) {
+    const batch = blocks.slice(i, i + CRITIC_BATCH);
+    out.calls++;
+    const raw = await callOptional(call, criticMessages(quote, batch, outline, common),
+      CRITIC_LIMIT, 'P5.2 独立核查', model);
+    if (!raw || raw.outputIncomplete || !Array.isArray(raw.edits) || !Array.isArray(raw.issues)) {
+      out.failed.push(batch.map(b => b.key));
+      out.blocks.push(...batch);
+      continue;
+    }
+    const checked = applyCritic(batch, raw);
+    out.blocks.push(...checked.blocks);
+    out.applied += checked.applied;
+    out.rejected += checked.rejected;
+    out.linkFixes.push(...checked.linkFixes.filter(f => batch.some(b => b.key === f.key)));
+    // Forward only verifiable local claims to the existing evidence stage.
+    for (const issue of checked.issues) {
+      const block = checked.blocks.find(b => b.key === issue?.key);
+      const claim = typeof issue?.quote === 'string' ? issue.quote.trim() : '';
+      if (!block || claim.length < 4 || claim.length > 220 || /[|\n]/.test(claim) ||
+          !block.text.includes(claim) || block.text.indexOf(claim) !== block.text.lastIndexOf(claim)) continue;
+      block.doubts.push({quote: claim, reason: String(issue.reason || '').slice(0, 200)});
+      out.issues++;
+    }
+  }
+  return out;
+}
+
+function readingMessages(blocks, overlaps = [], shared = reading.sharedPassages(blocks), targets = reading.targets(blocks,shared,overlaps)) {
+  return promptContract.stage({
+    system: [STUDY.readingSystem, STUDY.reviewOverlap].join('\n'),
+    payload: { cards: blocks.map(({key,title,text,core,confusion,example}) =>
+      ({key,title,text:core && text.startsWith(core+'\n\n') ? text.slice(core.length+2) : text,confusion,example})), overlaps, shared, targets },
   });
 }
 
@@ -196,7 +282,7 @@ function extrasMessages(quote, blocks, framework, common) {
   return promptContract.stage({
     base: baseCommon(common),
     system: STUDY.extrasSystem,
-    quality: [STUDY.comparison, STUDY.synthesis, STUDY.confusion, STUDY.exam, STUDY.review].join('\n'),
+    quality: [STUDY.comparison, STUDY.synthesis, STUDY.confusion, STUDY.exam, STUDY.review, STUDY.assessment, STUDY.examFocus].join('\n'),
     task: STUDY.extrasTask,
     contract: STUDY.extrasContract,
     payload: {
@@ -205,6 +291,7 @@ function extrasMessages(quote, blocks, framework, common) {
         title: block.title,
         core: block.core || '',
         text: block.text,
+        focus: block.emphasis === '重点' || undefined,
         sourceIds: block.sourceIds,
         confusion: block.confusion || '',
         questions: block.questions || [],
@@ -217,31 +304,21 @@ function extrasMessages(quote, blocks, framework, common) {
   });
 }
 
-function coverageRepairMessages(quote, units, common, { maxBlocks = 1 } = {}) {
+function coverageRepairMessages(quote, units, common, {maxBlocks = 1, blocks = [], maxUpdates = 2} = {}) {
+  const allowNew = maxBlocks > 0;
   return promptContract.stage({
     base: baseCommon(common),
-    system: STUDY.coverageRepairSystem,
-    quality: STUDY.coverage,
-    task: STUDY.coverageRepairTask,
-    contract: STUDY.coverageRepairContract,
+    system: allowNew ? STUDY.coverageRepairSystem : STUDY.coverageMergeSystem,
+    quality: [STUDY.writerQuality, STUDY.detail, STUDY.coveragePoints, STUDY.coverageUpdates].join('\n'),
+    task: allowNew ? STUDY.coverageRepairTask : STUDY.coverageMergeTask,
+    contract: [allowNew && STUDY.coverageRepairContract, STUDY.coverageMergeContract].filter(Boolean).join('\n'),
     payload: {
-      maxBlocks: Math.max(1, Number(maxBlocks) || 1),
-      units: units.map(unit => ({ id: unit.id, label: unit.label, textbook: !!unit.textbook, sourceIds: unit.ids, text: unit.text })),
-    },
-  });
-}
-
-function coverageMergeMessages(quote, units, blocks, common, { maxUpdates = 2 } = {}) {
-  return promptContract.stage({
-    base: baseCommon(common),
-    system: STUDY.coverageMergeSystem,
-    quality: STUDY.coverage,
-    task: STUDY.coverageMergeTask,
-    contract: STUDY.coverageMergeContract,
-    payload: {
-      maxUpdates: Math.max(1, Number(maxUpdates) || 1),
-      units: units.map(unit => ({ id: unit.id, label: unit.label, textbook: !!unit.textbook, sourceIds: unit.ids, text: unit.text })),
-      cards: blocks.map(block => ({ key: block.key, title: block.title, core: block.core || '', headings: (block.sections || []).map(section => section.heading) })),
+      maxBlocks, maxUpdates, units,
+      cards: blocks.map(block => ({
+        key: block.key, title: block.title, core: block.core || '',
+        headings: (block.sections || []).map(section => section.heading),
+        remainingSections: Math.max(0, STUDY.limits.maxSections - block.sections.length),
+      })),
     },
   });
 }
@@ -281,16 +358,30 @@ function normalizeSections(raw) {
     }
     if (kind === 'flow') {
       const nodes = flowNodes(item.items);
-      if (nodes.length < STUDY.limits.minFlowNodes || nodes.length > STUDY.limits.maxFlowNodes) continue;
-      sections.push({ heading, kind, items: nodes });
+      if (!nodes.length) continue;
+      if (nodes.length >= STUDY.limits.minFlowNodes && nodes.length <= STUDY.limits.maxFlowNodes) {
+        sections.push({ heading, kind, items: nodes });
+        continue;
+      }
+      // The node limit is a rendering constraint. Preserve the writer's
+      // original groups when a step itself contains a cause-and-effect arrow.
+      const groups = Array.isArray(item.items) ? item.items.flat(Infinity).map(stringOf).map(t=>t.trim()).filter(Boolean) : [];
+      const limit = STUDY.limits.maxSectionItems;
+      const steps = [];
+      if (groups.length >= 2 && groups.length <= limit) {
+        steps.push(...groups);
+      } else {
+        const size = Math.ceil(nodes.length / limit);
+        for (let i = 0; i < nodes.length; i += size) steps.push(nodes.slice(i,i+size).join(' → '));
+      }
+      sections.push({heading, kind:steps.length === 1 ? 'paragraph' : 'steps', items:steps});
       continue;
     }
     const values = Array.isArray(item && item.items) ? item.items : typeof item?.items === 'string' ? [item.items] : [];
     const items = values.map(value => stringOf(value).trim()).filter(Boolean);
     if (!items.length) continue;
     // Keep a single-item legacy section; the structural check reports density.
-    const max = kind === 'paragraph' ? 3 : STUDY.limits.maxSectionItems;
-    sections.push({ heading, kind, items: items.slice(0, max) });
+    sections.push({ heading, kind, items: items.slice(0, STUDY.limits.maxSectionItems) });
   }
   return sections;
 }
@@ -345,11 +436,6 @@ function normalizeLinks(raw, note, byKey) {
   return links;
 }
 
-function emphasisFor(block, evidenceText) {
-  const cue = /(重点|掌握|记住|考试|考点|必考)/.test(String(evidenceText || ''));
-  return cue ? '重点' : '一般';
-}
-
 function coreOf(block) {
   return clamp(block && block.core, STUDY.limits.maxCoreChars);
 }
@@ -364,7 +450,7 @@ function normalizeBlock(raw, note, quote) {
     lectureIds: quote.lectureIds,
     fallbackIds: note.sourceIds,
   });
-  const evidenceText = source.sourceIds.map(id => byId.get(id)?.text || '').join('\n');
+  const focused = source.sourceIds.some(id => coverage.explicitFocus(byId.get(id)?.originalText));
   const priority = [1, 2, 3].includes(Number(raw && raw.priority)) ? Number(raw.priority) : 2;
   const cues = (Array.isArray(raw && raw.cues) ? raw.cues : []).map(value => String(value || '').trim()).filter(Boolean).slice(0, STUDY.limits.maxCues);
   const questions = (Array.isArray(raw && raw.questions) ? raw.questions : []).filter(item => item && typeof item.q === 'string' && typeof item.a === 'string' && item.q.trim() && item.a.trim()).map(item => ({ q: String(item.q).trim().slice(0, 500), a: String(item.a).trim().slice(0, 1200) })).slice(0, STUDY.limits.maxQuestions);
@@ -386,10 +472,11 @@ function normalizeBlock(raw, note, quote) {
     questions,
     links: normalizeLinks(raw, note, byKey),
     sourceIds: source.sourceIds,
+    checks: references.verifiedChecks(raw?.checks, quote.refs || [], byId, source.sourceIds),
     doubts: Array.isArray(raw && raw.doubts) ? raw.doubts.filter(item => item && typeof item.quote === 'string' && item.quote.trim()).slice(0, 20) : [],
     textbookSection: note.textbookSection || '',
     section: '课堂知识',
-    emphasis: emphasisFor(raw, evidenceText),
+    emphasis: focused ? '重点' : '一般',
   };
   block.text = serializeNote(block);
   if (!block.questions.length) {
@@ -430,12 +517,17 @@ function fallbackFramework(notes) {
 
 function applyCritic(blocks, raw) {
   let applied = 0, rejected = 0;
+  for (const entry of Array.isArray(raw?.distinctions) ? raw.distinctions : []) {
+    const block = blocks.find(b => b.key === entry?.key);
+    if (block && typeof entry.text === 'string' && entry.text.length <= 240) block.confusion = entry.text.trim();
+  }
   for (const edit of Array.isArray(raw && raw.edits) ? raw.edits : []) {
     const block = blocks.find(item => item.key === edit?.key);
     if (!block || typeof edit.before !== 'string' || !edit.before || typeof edit.after !== 'string' || edit.after.length > 12000) { rejected++; continue; }
     if (!edit.after.trim() || /^[。；，、！？：;,.!?:]+$/.test(edit.after.trim())) { rejected++; continue; }
+    if (/课堂提问|课堂先问|老师[说问]|学生回答|本卡|[？]/.test(edit.after)) { rejected++; continue; }
     if (block.text.indexOf(edit.before) < 0 || block.text.indexOf(edit.before) !== block.text.lastIndexOf(edit.before)) { rejected++; continue; }
-    const next = block.text.replace(edit.before, edit.after);
+    const next = block.text.replace(edit.before, () => edit.after);
     // A critic may correct body wording, but it must not delete the one-sentence
     // conclusion the card is built around. Reject instead of silently saving a
     // card that starts at its first section heading. Compare the same clamped
@@ -513,7 +605,7 @@ function quoteWindows(text, needles) {
     });
 }
 
-function pickEvidenceQuotes(blocks, snap) {
+function pickEvidenceQuotes(blocks, snap, assignments = []) {
   const lecture = sourcesOf(snap);
   const byId = new Map(lecture.map(source => [source.id, source]));
   const report = [];
@@ -527,14 +619,17 @@ function pickEvidenceQuotes(blocks, snap) {
       // source.text is the cleaned copy used for writing; source.originalText
       // is the raw segment the worker re-checks during adoption.
       const raw = String(source.originalText || source.text || '');
+      const focus = assignments.find(a=>a.sourceId===id);
       for (const sentence of sentenceCandidates(raw)) {
         const length = Array.from(sentence).length;
         if (length < 12 || length > 160) continue;
-        const score = needles.reduce((sum, needle) => sum + (sentence.includes(needle) ? 1 : 0), 0);
+        const reminder = coverage.explicitFocus(sentence);
+        if (reminder && focus && !focus.keys.includes(block.key)) continue;
+        const score = (reminder ? 10 : 0) + needles.reduce((sum, needle) => sum + (sentence.includes(needle) ? 1 : 0), 0);
         if (score === 0 && quotes.length) continue;
         quotes.push({ quote: sentence, sourceId: id, location: String(source.location || ''), score });
       }
-      if (!quotes.some(item => item.sourceId === id)) {
+      if ((!focus || focus.keys.includes(block.key)) && !quotes.some(item => item.sourceId === id)) {
         const window = quoteWindows(raw, needles)[0];
         if (window) quotes.push({ quote: window, sourceId: id, location: String(source.location || ''), score: 1 });
       }
@@ -575,7 +670,6 @@ function markdownTable(columns, rows) {
 function detailsFor(block, { quotes = [], byKey } = {}) {
   const parts = [];
   const add = (title, body) => { if (body) parts.push('## ' + title + '\n' + body); };
-  if (block.termWarnings && block.termWarnings.length) add('名称核对', block.termWarnings.map(term => `- ${term}：课堂转写中未逐字出现，已保留，建议对照课件核对。`).join('\n'));
   if (quotes.length) add('课堂原句', quotes.map(item => `- ${item.location ? item.location + '：' : ''}“${item.quote}”`).join('\n'));
   if (block.links && block.links.length && byKey) add('知识联系', block.links.map(link => `- ${link.type}：${byKey.get(link.to) || link.to}${link.reason ? ' — ' + link.reason : ''}`).join('\n'));
   return parts.join('\n\n').trim();
@@ -751,7 +845,7 @@ function buildSummary(blocks, extras, audit, outline, fallbackIds) {
   });
   if (extras.examQuestions.length) extrasRows.push({ title: '考试型自测', text: extras.examQuestions.map((item, index) => `${index + 1}. ${item.question}\n参考答案：${item.answer}${item.points.length ? '\n得分点：' + item.points.join('；') : ''}`).join('\n\n'), sourceIds: extras.examQuestions.flatMap(item => item.sourceIds).slice(0, 8) });
   if (extras.reviewPlan.length) extrasRows.push({ title: '复习计划', text: extras.reviewPlan.map(item => `${item.stage}（${item.minutes} 分钟）：${item.task}`).join('\n'), sourceIds: ids });
-  const omitted = (outline.omissions || []).map(item => item.reason).filter(Boolean);
+  const omitted = (audit.omissions || []).map(item => item.reason).filter(Boolean);
   const coverageText = [
     `覆盖：${audit.coveredSegments}/${audit.totalSegments} 段（${(audit.rate * 100).toFixed(1)}%）。`,
     omitted.length ? `明确省略：${omitted.join('、')}。` : '',
@@ -769,8 +863,8 @@ function structureReport(blocks) {
   }
 }
 
-function coverageText(audit, outline) {
-  const omitted = (outline.omissions || []).map(item => item.reason).filter(Boolean);
+function coverageText(audit) {
+  const omitted = (audit.omissions || []).map(item => item.reason).filter(Boolean);
   return [
     `覆盖：${audit.coveredSegments}/${audit.totalSegments} 段（${(audit.rate * 100).toFixed(1)}%）`,
     omitted.length ? `明确省略：${omitted.join('、')}` : '',
@@ -794,17 +888,23 @@ function sectionHeadings(block) {
   }
   // The critic, term guard and short-card merge only edit text, so sections can
   // lag behind. A heading already present in the saved text is authoritative.
-  for (const line of String(block && block.text || '').split(/\r?\n/)) {
+  for (const line of [block.text, block.expandedDetails].join('\n').split(/\r?\n/)) {
     const match = /^##\s+(.+?)\s*$/.exec(line);
     if (match) headings.add(match[1].trim());
   }
   return headings;
 }
 
-function applyCoverageMerge(blocks, raw, { allowed, unitIds, lectureIds }) {
+function applyCoverageMerge(blocks, raw, { allowed, unitIds, lectureIds, gaps = [] }) {
   const byKey = new Map(blocks.map(block => [block.key, block]));
   const merged = [];
-  for (const update of Array.isArray(raw && raw.updates) ? raw.updates : []) {
+  for (const entry of Array.isArray(raw && raw.updates) ? raw.updates : []) {
+    // Some replies put the metadata on a single section. Only lift it when
+    // attribution is unambiguous. Never share one section's IDs with another.
+    const nested = entry?.sourceIds == null && Array.isArray(entry?.sections) &&
+      entry.sections.length===1 && Array.isArray(entry.sections[0]?.sourceIds) ? entry.sections[0] : null;
+    const update = nested ? {...entry,sourceIds:nested.sourceIds,questions:entry.questions ?? nested.questions,
+      terms:entry.terms ?? nested.terms} : entry;
     const block = byKey.get(String(update && update.key || ''));
     if (!block) continue;
     const existing = sectionHeadings(block);
@@ -814,21 +914,74 @@ function applyCoverageMerge(blocks, raw, { allowed, unitIds, lectureIds }) {
     // which would resurrect a table or sentence the critic removed. The merge
     // may not exceed the writer contract's five-section budget.
     const room = Math.max(0, STUDY.limits.maxSections - currentSections.length);
-    const sections = normalizeSections(update)
-      .filter(section => !existing.has(section.heading))
-      .slice(0, room);
-    if (!sections.length) continue;
+    const sections = normalizeSections(update);
     const source = coverage.normalizeSourceIds(update, {
-      allowedSourceIds: allowed,
-      unitIds,
-      lectureIds,
-      fallbackIds: [],
+      allowedSourceIds: allowed, unitIds, lectureIds, fallbackIds: [],
     });
-    if (!source.sourceIds.length) continue;
-    const appended = serializeSections(sections);
-    if (!appended) continue;
-    block.text = [String(block.text || '').trim(), appended].filter(Boolean).join('\n\n');
-    block.sections = [...currentSections, ...sections];
+    if (!source.sourceIds.length || !sections.length) continue;
+    const required = checkpoints.forIds(gaps,source.sourceIds);
+    const fresh = [];
+    let body = String(block.text || '').trim();
+    // A targeted paragraph can extend a matching section even if another
+    // slot is free. Never reserialize stale text or move a cited quote.
+    let extensions = 0;
+    for (const section of sections) {
+      if (nested && nested.sourceIds.some(id=>!source.sourceIds.includes(id))) {
+        if (!required.length || section.kind!=='paragraph') continue;
+        section.items = section.items.filter(s=>required.some(t=>checkpoints.explains(s,t)));
+        if (!section.items.length) continue;
+      }
+      if (!existing.has(section.heading)) {
+        fresh.push(section);
+        existing.add(section.heading);
+        continue;
+      }
+      if (!required.length || section.kind !== 'paragraph') continue;
+      const paragraph = section.items.join('\n\n');
+      const heading = '## ' + section.heading + '\n';
+      const at = body.indexOf(heading);
+      if (at < 0 || body.includes(paragraph) || !required.some(t=>checkpoints.explains(paragraph,t))) continue;
+      const name = required.find(t=>/^\p{Script=Han}+$/u.test(t) && checkpoints.explains(paragraph,t));
+      if (room>fresh.length && name && !section.heading.includes(name) && !existing.has(name)) {
+        fresh.push({...section,heading:name});
+        existing.add(name);
+        continue;
+      }
+      const next = body.indexOf('\n## ', at + heading.length);
+      const pos = next < 0 ? body.length : next;
+      body = body.slice(0,pos).trimEnd() + '\n\n' + paragraph + (next < 0 ? '' : '\n' + body.slice(pos));
+      extensions++;
+    }
+    if (!fresh.length && !extensions) continue;
+    // Put a requested explanation in the last free slot before moving
+    // secondary material to the folded details.
+    if (required.length && fresh.length > room) {
+      const priority = section => required.some(t=>checkpoints.explains(serializeSections([section]),t)) ? 1 : 0;
+      fresh.sort((a,b)=>priority(b)-priority(a));
+    }
+    const visible = fresh.slice(0, room);
+    const appended = serializeSections(visible);
+    const overflow = serializeSections(fresh.slice(room));
+    if (!appended && !overflow && !extensions) continue;
+    const nextText = [body, appended].filter(Boolean).join('\n\n');
+    const taught = required.filter(t=>!checkpoints.explains(block.text,t) && checkpoints.explains(nextText,t));
+    if (required.length && !taught.length) continue;
+    // A successful patch may add one grounded self-test, never replace an
+    // existing question or take one from a rejected or unrelated card.
+    if (taught.length && (block.questions || []).length < STUDY.limits.maxQuestions) {
+      const question = Array.isArray(update.questions) && update.questions[0];
+      const {q,a} = question || {};
+      if (typeof q === 'string' && typeof a === 'string' && q.length<=500 && a.length<=1200 &&
+          taught.some(t=>q.includes(t) && checkpoints.explains(a,t)) &&
+          !(block.questions || []).some(item=>item.q.trim()===q.trim())) {
+        (block.questions ??= []).push({q:q.trim(),a:a.trim()});
+      }
+    }
+    block.text = nextText;
+    // Multiple updates can target the same card. Preserve the actual content,
+    // not just its source IDs, even when an earlier update took the last slot.
+    if (overflow) block.expandedDetails = [block.expandedDetails, overflow].filter(Boolean).join('\n\n');
+    block.sections = [...currentSections, ...visible];
     block.sourceIds = [...new Set([...(block.sourceIds || []), ...source.sourceIds])];
     for (const term of Array.isArray(update.terms) ? update.terms : []) {
       if ((block.terms || []).length >= STUDY.limits.maxTerms) break;
@@ -837,7 +990,7 @@ function applyCoverageMerge(blocks, raw, { allowed, unitIds, lectureIds }) {
       if ((block.terms || []).some(item => item.term === name)) continue;
       block.terms = [...(block.terms || []), { term: name.slice(0, 80), meaning: String(term.meaning || '').trim().slice(0, 240) }];
     }
-    merged.push({ key: block.key, sections: sections.length, ids: source.sourceIds.length });
+    merged.push({ key: block.key, sections: fresh.length + extensions, ids: source.sourceIds.length });
   }
   return merged;
 }
@@ -848,6 +1001,8 @@ async function run({ quote, call, common = '', onCandidate = () => {} }) {
   if (!lecture.length) throw new Error('P5.2 需要课堂转写');
   const lectureIds = new Set(lecture.map(source => source.id));
   const units = coverage.coverageUnits(lecture);
+  const points = checkpoints.collect(lecture, references.indexPages(snap).pages);
+  for (const unit of units) unit.points = checkpoints.forIds(points, unit.ids);
   if (!units.length) throw new Error('P5.2 没有可用的课堂单元');
   const unitIds = coverage.unitMap(units);
   const lectureChars = lecture.reduce((sum, source) => sum + source.text.length, 0);
@@ -860,7 +1015,7 @@ async function run({ quote, call, common = '', onCandidate = () => {} }) {
   if (!outline.notes.length) {
     // Deterministic fallback: one note per coverage unit, capped at maxNotes.
     const fallback = {
-      notes: units.slice(0, STUDY.limits.maxNotes).map((unit, index) => ({
+      notes: units.map((unit, index) => ({
         key: 'n' + (index + 1),
         title: unit.label === coverage.SUPPLEMENT ? '课堂补充 ' + (index + 1) : unit.label,
         objective: '覆盖本段课堂内容',
@@ -874,148 +1029,187 @@ async function run({ quote, call, common = '', onCandidate = () => {} }) {
   }
   if (!outline.notes.length) throw new Error('P5.2 提纲没有可用学习单元');
 
-  let frameworkRaw = await callOptional(call, frameworkMessages({ ...quote, units }, outline, common), 4096, 'P5.2 建立知识框架', model);
-  if (!frameworkRaw) frameworkRaw = await callOptional(call, frameworkMessages({ ...quote, units }, outline, common), 4096, 'P5.2 建立知识框架', model);
+  // One complete response instead of repeating the same truncated request.
+  const frameworkRaw = await callOptional(call, frameworkMessages({ ...quote, units }, outline, common), FRAMEWORK_LIMIT, 'P5.2 建立知识框架', model);
   const framework = frameworkRaw ? normalizeFramework(frameworkRaw, outline.notes) : fallbackFramework(outline.notes);
   if (!framework.nodes.length) Object.assign(framework, fallbackFramework(outline.notes));
 
   const byKey = new Map(outline.notes.map(note => [note.key, note.title]));
   const keyPoints = new Map(framework.nodes.map(node => [node.key, node.points || []]));
+  const owners = checkpoints.owners(points, outline.notes, keyPoints);
+  const reserved = checkpoints.reservations(outline.notes, points, owners, lecture);
   const clusters = coverage.clusters(outline.notes, units, { size: STUDY.limits.defaultNotesPerWriter, maxChars: 3600 });
+  const topics = outline.notes.map(({key,title,objective}) => ({key,title,objective: clamp(objective, 80)}));
+  const topicByKey = new Map(topics.map(t => [t.key,t]));
+  const matches = pageMatches(snap, outline.notes);
+  const amendedKeys = new Set();
   let blocks = [];
-  const missing = [];
+  const missingNotes = [];
+  const restoredNotes = [];
   for (const cluster of clusters) {
     writerCalls.count++;
-    const messages = writerMessages({ ...quote, units }, cluster, common, Object.fromEntries(keyPoints));
+    const task = { ...quote, units, topics, points, owners, reserved };
+    const messages = writerMessages(task, cluster, common, Object.fromEntries(keyPoints), matches);
     let raw = await callOptional(call, messages, 16384, 'P5.2 写作 ' + cluster.map(note => note.title).join('、'), model);
-    let found = new Map((Array.isArray(raw && raw.blocks) ? raw.blocks : []).map(item => [item && item.key, item]));
-    const missingNotes = cluster.filter(note => !found.has(note.key));
-    if (missingNotes.length) {
-      raw = await callOptional(call, messages, 16384, 'P5.2 重试 ' + cluster.map(note => note.title).join('、'), model);
-      found = new Map((Array.isArray(raw && raw.blocks) ? raw.blocks : []).map(item => [item && item.key, item]));
+    const found = new Map((Array.isArray(raw && raw.blocks) ? raw.blocks : []).map(item => [item && item.key, item]));
+    const retry = cluster.filter(note => !found.has(note.key));
+    if (retry.length) {
+      // Identical requests reuse the cached partial reply. Reissue only the
+      // missing keys and never replace a successful sibling with a retry.
+      const retryMessages = writerMessages({ ...task, retry:true }, retry, common, Object.fromEntries(keyPoints), matches);
+      writerCalls.count++;
+      raw = await callOptional(call, retryMessages, 16384, 'P5.2 重试 ' + retry.map(note => note.title).join('、'), model);
+      for (const item of Array.isArray(raw?.blocks) ? raw.blocks : []) {
+        if (retry.some(note=>note.key===item?.key)) found.set(item.key,item);
+      }
     }
     for (const note of cluster) {
       const item = found.get(note.key);
-      if (!item) { missing.push(note.title); continue; }
+      if (!item) { missingNotes.push(note); continue; }
       blocks.push(normalizeBlock(item, note, {
         snap,
+        refs: matches.get(note.key),
         unitIds,
         lectureIds,
         byKey,
       }));
+      topicByKey.get(note.key).written = blocks.at(-1).sections.map(s=>clamp(s.heading,32)).filter(Boolean);
     }
   }
   if (!blocks.length) throw new Error('P5.2 没有写出可用笔记');
 
-  let criticRaw = await callOptional(call, criticMessages({ ...quote, units }, blocks, outline, common), 8192, 'P5.2 独立核查', model);
-  const criticCalls = { count: 1 };
-  const critic = criticRaw ? applyCritic(blocks, criticRaw) : { blocks, drops: [], linkFixes: [], issues: [], applied: 0, rejected: 0 };
-  blocks = critic.blocks;
-  if (!blocks.length) throw new Error('P5.2 核查后没有可用笔记');
-
   const merged = coverage.mergeShortNotes(blocks, { minChars: 150, maxNotes: STUDY.limits.maxNotes });
   blocks = merged.blocks;
-  const allIds = new Set((snap.evidence || []).map(item => item.id));
-  // Repair coverage before the detail/title passes so a repaired card receives
-  // the same guards, quotes, links and folded details as every written card.
-  let audit = coverage.coverageAudit(blocks, units, outline.omissions, lectureIds);
+  const restoredFocus = coverage.recoverFocus(blocks, lecture, units, outline);
+  const allIds = lectureIds;
+  const auditSources = () => coverage.coverageAudit(blocks, units, outline.omissions, lectureIds);
+  let audit = auditSources();
+  let gaps = checkpoints.missing(points, blocks);
+  const initialGaps = gaps.map(p=>p.term);
+  const heldIds = new Set(gaps.flatMap(p=>p.sourceIds));
   let repairReport = null;
-  let attachedReport = null;
-  if (audit.unassigned.length) {
-    const attached = coverage.attachUnassigned(blocks, units, audit.unassigned);
-    if (attached.attached.length) {
-      audit = coverage.coverageAudit(blocks, units, outline.omissions, lectureIds);
-      attachedReport = {
-        cards: attached.attached.length,
-        segments: attached.attached.reduce((sum, item) => sum + item.ids.length, 0),
-        remaining: audit.unassigned.length,
-      };
-      repairReport = { added: 0, ...attachedReport };
+  if (audit.unassigned.length || gaps.length) {
+    // A nearby citation cannot stand in for an unexplained name, reminder
+    // or worked example. Keep these segments eligible for actual writing.
+    const safe = units.filter(unit => !references.reasoning.test(unit.text) &&
+      !unit.focusIds?.some(id => audit.unassigned.includes(id)));
+    const attached = coverage.attachUnassigned(blocks, safe, audit.unassigned.filter(id=>!heldIds.has(id)));
+    audit = auditSources();
+    repairReport = {added:0, attached:attached.attached.length, merged:0, mergedSections:0, rejected:0};
+    const room = Math.max(0, STUDY.limits.maxNotes - blocks.length);
+    // Same upper bounds as before: one full repair or two short merge passes.
+    for (let round=0; round < (room ? 1 : 2); round++) {
+      const pending = checkpoints.repairUnits(units,lecture,audit,gaps,blocks,outline);
+      if (!pending.length) break;
+      const allowed = new Set(pending.flatMap(u=>u.sourceIds));
+      const maxBlocks = Math.min(room,pending.length);
+      const maxUpdates = Math.max(2,Math.min(blocks.length,allowed.size));
+      const messages = coverageRepairMessages(quote,pending,common,{maxBlocks,blocks,maxUpdates});
+      mergeCalls.count++;
+      const raw = await callOptional(call,messages,room ? 16384 : 8192,
+        room ? 'P5.2 补写未归属单元' : 'P5.2 合并未归属单元', model);
+      if (!raw || raw.outputIncomplete) break;
+      const updates = Array.isArray(raw.updates) ? raw.updates.slice(0,maxUpdates) : [];
+      const updated = applyCoverageMerge(blocks,{updates},{allowed,unitIds,lectureIds,gaps});
+      for (const update of updated) amendedKeys.add(update.key);
+      repairReport.merged += updated.length;
+      repairReport.mergedSections += updated.reduce((n,u)=>n+u.sections,0);
+      repairReport.rejected += updates.length-updated.length;
+      if (updated.length) {
+        audit = auditSources();
+        gaps = checkpoints.missing(points,blocks);
+      }
+      if (!room && !updated.length) break;
+      if (!room) continue;
+      // Do not let a second, catch-all card re-use the IDs just repaired.
+      const remaining = new Set([...audit.unassigned,...gaps.flatMap(p=>p.sourceIds)]);
+      const byKeyTitles = new Map(blocks.map(b=>[b.key,b.title]));
+      for (const item of Array.isArray(raw.blocks) ? raw.blocks : []) {
+        if (repairReport.added >= maxBlocks) break;
+        const {sourceIds} = coverage.normalizeSourceIds(item,{allowedSourceIds:remaining,unitIds,lectureIds});
+        if (!sourceIds.length || !item?.title) { repairReport.rejected++; continue; }
+        let i = repairReport.added + 1;
+        while (byKeyTitles.has('r'+i)) i++;
+        const note = {key:'r'+i, title:String(item.title), kind:item.kind || '概念', sourceIds};
+        const block = normalizeBlock(item,note,{snap,unitIds,lectureIds,byKey:byKeyTitles});
+        const required = checkpoints.forIds(gaps,sourceIds);
+        if (!block.sections.length || (required.length && !required.some(t=>checkpoints.explains(block.text,t))) ||
+            checkpoints.repeatsTopics(block,blocks,gaps)) {
+          repairReport.rejected++;
+          continue;
+        }
+        const restored = coverage.repairedNote(block,missingNotes.filter(n=>!byKeyTitles.has(n.key)));
+        if (restored) {
+          block.key = restored.key;
+          restoredNotes.push({key:restored.key,title:block.title});
+          const index = outline.notes.indexOf(restored);
+          const next = blocks.findIndex(b=>outline.notes.findIndex(n=>n.key===b.key)>index);
+          blocks.splice(next<0 ? blocks.length : next,0,block);
+        } else blocks.push(block);
+        byKeyTitles.set(block.key, block.title);
+        amendedKeys.add(block.key);
+        for (const id of block.sourceIds) remaining.delete(id);
+        repairReport.added++;
+      }
     }
+    repairReport.mergedRounds = mergeCalls.count;
+    if (!room && !repairReport.merged) repairReport.saturated = true;
   }
-  const missingUnits = units.filter(unit => unit.ids.some(id => audit.unassigned.includes(id)));
-  const room = Math.max(0, STUDY.limits.maxNotes - blocks.length);
-  if (missingUnits.length && room > 0) {
-    const maxBlocks = Math.max(1, Math.min(room, missingUnits.length));
-    const repairRaw = await callOptional(call, coverageRepairMessages({ ...quote, units }, missingUnits, common, { maxBlocks }), 16384, 'P5.2 补写未归属单元', model);
-    const repaired = [];
-    const byKeyTitles = new Map(blocks.map(block => [block.key, block.title]));
-    const allowedRepair = new Set(audit.unassigned);
-    for (const item of Array.isArray(repairRaw && repairRaw.blocks) ? repairRaw.blocks : []) {
-      if (repaired.length >= maxBlocks) break;
-      const source = coverage.normalizeSourceIds(item, {
-        allowedSourceIds: allowedRepair,
-        unitIds,
-        lectureIds,
-        fallbackIds: missingUnits[0]?.ids || [],
-      });
-      if (!source.sourceIds.length) continue;
-      const unit = units.find(value => value.ids.includes(source.sourceIds[0])) || missingUnits[0];
-      const note = {
-        key: 'r' + (repaired.length + 1),
-        title: String(item && item.title || unit?.label || '课堂补充'),
-        objective: '',
-        kind: String(item && item.kind || '概念'),
-        textbookSection: unit && unit.textbook ? unit.label : '',
-        sourceIds: source.sourceIds,
-      };
-      const block = normalizeBlock(item, note, { snap, unitIds, lectureIds, byKey: byKeyTitles });
-      if (block.sourceIds.length) repaired.push(block);
-    }
-    if (repaired.length) {
-      blocks.push(...repaired);
-      audit = coverage.coverageAudit(blocks, units, outline.omissions, lectureIds);
-      repairReport = { added: repaired.length, attached: attachedReport?.cards || 0, remaining: audit.unassigned.length };
-    }
-  } else if (missingUnits.length) {
-    // The outline already hit the card cap. Merge the orphan units into the
-    // closest existing cards instead of silently accepting a coverage gap.
-    // Two bounded rounds cover a long tail (e.g. karyotype + giant chromosomes)
-    // without turning the repair into an unbounded retry loop.
-    let mergedTotal = 0, mergedSections = 0, rounds = 0;
-    let remainingUnits = missingUnits;
-    while (remainingUnits.length && rounds < 2) {
-      rounds += 1;
-      mergeCalls.count += 1;
-      const mergeRaw = await callOptional(call, coverageMergeMessages({ ...quote, units }, remainingUnits, blocks, common, { maxUpdates: 2 }), 8192, 'P5.2 合并未归属单元', model);
-      const updated = applyCoverageMerge(blocks, mergeRaw, { allowed: new Set(audit.unassigned), unitIds, lectureIds });
-      if (!updated.length) break;
-      mergedTotal += updated.length;
-      mergedSections += updated.reduce((sum, item) => sum + item.sections, 0);
-      audit = coverage.coverageAudit(blocks, units, outline.omissions, lectureIds);
-      remainingUnits = units.filter(unit => unit.ids.some(id => audit.unassigned.includes(id)));
-    }
-    if (mergedTotal) {
-      repairReport = {
-        added: 0,
-        attached: attachedReport?.cards || 0,
-        merged: mergedTotal,
-        mergedSections,
-        mergedRounds: rounds,
-        remaining: audit.unassigned.length,
-      };
-    } else {
-      repairReport = { added: 0, attached: attachedReport?.cards || 0, remaining: audit.unassigned.length, saturated: true };
-    }
+
+  // Finalize the draft before batching: patches and new cards receive the
+  // same independent review as the original writer output.
+  if (amendedKeys.size) {
+    for (const [key,pages] of pageMatches(snap, blocks.filter(b=>amendedKeys.has(b.key)))) matches.set(key,pages);
   }
+  const critic = await reviewBatches({ ...quote, matches }, blocks, outline, common, call, model);
+  blocks = critic.blocks;
+  if (!blocks.length) throw new Error('P5.2 核查后没有可用笔记');
   const evidenceById = new Map((snap.evidence || []).filter(item => item && typeof item.text === 'string').map(item => [item.id, item.text]));
   const glossary = quote.glossary instanceof Set ? quote.glossary : new Set(Array.isArray(quote.glossary) ? quote.glossary : []);
+  const witnesses = evidenceReview.witnesses(snap);
+  const evidenceReport = await evidenceReview.verify(blocks, witnesses,
+    (messages, limit, label) => callOptional(call, messages, limit, label, model),
+    snap.professionalVerificationEnabled === true ? quote.search : null);
   const guard = termGuard.apply(blocks, evidenceById, { glossary });
-  const doubt = doubtResolver.resolve({ blocks, evidence: snap.evidence || [], glossary });
+  const doubt = doubtResolver.resolve({ blocks, evidence: witnesses, glossary, evidenceItems: evidenceReport.items });
   blocks = doubt.blocks;
   if (!blocks.length) throw new Error('P5.2 疑点清理后没有可用笔记');
+  const focusIds = new Set(units.flatMap(unit => unit.focusIds || []));
+  const focusAssignments = coverage.focusAssignments(blocks,lecture,focusIds);
+  const focusKeys = new Set(focusAssignments.flatMap(item=>item.keys));
+  for (const block of blocks) {
+    const focused = focusKeys.has(block.key);
+    block.emphasis = focused ? '重点' : '一般';
+    if (focused) block.priority = 3;
+  }
+  audit = coverage.coverageAudit(blocks, units, outline.omissions, lectureIds);
+  if (repairReport) repairReport.remaining = audit.unassigned.length;
 
+  const readingReport = reading.organize(blocks, evidenceById, matches);
+  readingReport.overlaps = reading.overlaps(blocks);
+  const shared = reading.sharedPassages(blocks);
+  const targets = reading.targets(blocks,shared,readingReport.overlaps);
+  readingReport.targets = targets.length;
+  readingReport.sharedPairs = shared.length;
+  const readingReview = await callOptional(call, readingMessages(blocks, readingReport.overlaps, shared, targets), 10000, 'P5.2 核对分点与易混判据', model);
+  Object.assign(readingReport, reading.finish(blocks, readingReview, points, targets));
+  readingReport.bilingual = bilingual(blocks, witnesses, quote.termTables);
   let detailCounts = { terms: 0, example: 0, confusion: 0, cues: 0, questions: 0, links: 0 };
   for (const block of blocks) {
     const evidence = (block.sourceIds || []).map(id => evidenceById.get(id)).filter(Boolean);
-    const filtered = detailGuard.filterDetails(block, evidence, glossary);
+    const confirmed = doubt.resolutions.filter(r => r.blockKey === block.key && r.decision === 'confirmed' && r.term).map(r => r.term);
+    const supported = evidenceReport.items.filter(r => r.key === block.key && r.located &&
+      ['confirm', 'correct'].includes(r.decision)).map(r => r.after || r.quote);
+    const filtered = detailGuard.filterDetails(block, [...evidence, ...supported], new Set([...glossary, ...confirmed]));
     for (const [key, value] of Object.entries(filtered.counts || {})) detailCounts[key] += value;
   }
+  readingReport.foldedGlosses = reading.compactGlosses(blocks);
+  readingReport.distinctions = blocks.filter(block => block.confusion).length;
   // The detail guard can remove a question that quotes an unsupported term.
   // Guarantee one grounded self-test after that pass rather than shipping a
   // card with zero questions.
   for (const block of blocks) {
-    if (!(block.questions || []).length) {
+    if (!(block.questions || []).length && block.core) {
       block.questions = [{ q: `请用自己的话解释“${block.title}”的核心机制。`, a: block.core }];
     }
   }
@@ -1032,34 +1226,69 @@ async function run({ quote, call, common = '', onCandidate = () => {} }) {
     titleReport = { issues: [{ code: 'title-finalizer-failed', message: String(error && error.message || error).slice(0, 160) }], changed: 0 };
   }
 
-  const quoteReport = pickEvidenceQuotes(blocks, snap);
+  const quoteReport = pickEvidenceQuotes(blocks, snap, focusAssignments);
   const finalByKey = new Map(blocks.map(block => [block.key, block.title]));
   for (const block of blocks) mergeLinks(block, framework, critic.linkFixes, finalByKey);
-  cardLength.apply(blocks, { limit: STUDY.limits.maxBodyChars });
+  // Keep reviewed list items and mechanisms together. The dense-paragraph
+  // check works within each section instead of folding the end of a card.
   for (const block of blocks) {
     const quotes = (block.evidenceQuotes || []).map(item => ({ ...item, location: item.location || '' }));
     block.expandedDetails = [String(block.expandedDetails || '').trim(), detailsFor(block, { quotes, byKey: finalByKey })].filter(Boolean).join('\n\n').trim();
   }
 
   const extrasCalls = { count: 1 };
-  let extrasRaw = await callOptional(call, extrasMessages({ ...quote, units }, blocks, framework, common), 16384, 'P5.2 整理复习包', model);
+  const reviewBlocks = evidenceReview.reviewCopy(blocks, evidenceReport.items);
+  let extrasRaw = await callOptional(call, extrasMessages({ ...quote, units }, reviewBlocks, framework, common), 16384, 'P5.2 整理复习包', model);
   if (!extrasRaw) {
     // One retry for a failed call only; zero comparison tables is a valid result.
     extrasCalls.count++;
-    extrasRaw = await callOptional(call, extrasMessages({ ...quote, units }, blocks, framework, common), 16384, 'P5.2 重试复习包', model);
+    extrasRaw = await callOptional(call, extrasMessages({ ...quote, units }, reviewBlocks, framework, common), 16384, 'P5.2 重试复习包', model);
   }
-  const extras = normalizeExtras(extrasRaw, blocks, framework, allIds);
+  const extras = normalizeExtras(extrasRaw, reviewBlocks, framework, allIds);
+  const excluded = evidenceReport.items.filter(r=>r.decision!=='confirm' && r.quote.length>=4).map(r=>r.quote);
+  if (excluded.length) {
+    const safe = value => {
+      const text = JSON.stringify(value ?? '');
+      return !excluded.some(q=>text.includes(q));
+    };
+    for (const field of ['synthesis','comparisons','examQuestions','confusions','reviewPlan']) {
+      extras[field] = extras[field].filter(safe);
+    }
+    for (const b of blocks) {
+      b.questions = b.questions.filter(safe);
+      if (!safe(b.confusion)) b.confusion = '';
+    }
+  }
 
   const extrasComplete = extras.synthesis.length >= EXTRAS_MINIMUMS.synthesis
     && extras.confusions.length >= EXTRAS_MINIMUMS.confusions
     && extras.examQuestions.length >= EXTRAS_MINIMUMS.examQuestions
     && extras.reviewPlan.length >= EXTRAS_MINIMUMS.reviewStages;
   const structure = structureReport(blocks);
-  const outputIncomplete = !!(outline.incomplete || missing.length || audit.unassigned.length || audit.rate < 0.9 || !extrasComplete || (structure.failed || 0) > 0 || blocks.some(block => !(block.questions || []).length) || titleReport.issues.some(item => item.code === 'title-unresolved'));
+  const locations = new Map(lecture.map(s=>[s.id,String(s.location || '').split(' / ').at(-1)]));
+  // Automatic chapter labels can point at an unrelated textbook section.
+  // Prefer the actual lecture interval for locating a coverage row.
+  for (const row of audit.units) {
+    const ids = unitIds.get(row.id) || [];
+    const first = locations.get(ids[0])?.match(/^(\d+:\d\d(?::\d\d)?)[–-]/);
+    const last = locations.get(ids.at(-1))?.match(/[–-](\d+:\d\d(?::\d\d)?)$/);
+    if (first && last) row.interval = first[1]+'–'+last[1];
+  }
+  const missing = missingNotes.filter(note=>!blocks.some(b=>b.key===note.key &&
+    coverage.repairedNote(b,[note]))).map(note=>note.title);
+  const missingPoints = checkpoints.missing(points,blocks).map(point=>({
+    ...point, locations:[...new Set(point.sourceIds.map(id=>locations.get(id)).filter(Boolean))].slice(0,4),
+  }));
+  const outputIncomplete = !!(missingPoints.length || critic.failed.length || outline.incomplete || missing.length || audit.unassigned.length || audit.rate < 0.9 || !extrasComplete || (structure.failed || 0) > 0 || blocks.some(block => !(block.questions || []).length) || titleReport.issues.some(item => item.code === 'title-unresolved'));
   const summary = buildSummary(blocks, extras, audit, outline, allIds);
   const warnings = [];
+  if (critic.failed.length) warnings.push('独立核查有 ' + critic.failed.length + ' 批未完成，共 ' + critic.calls + ' 批。已保留对应草稿，未自动重试。');
   if (missing.length) warnings.push('有 ' + missing.length + ' 条笔记没有写出：' + missing.join('、'));
-  if (audit.unassigned.length) warnings.push('有 ' + audit.unassigned.length + ' 段课堂内容未归属，建议检查对应时间段');
+  if (audit.unassigned.length) warnings.push('有 ' + audit.unassigned.length + ' 段课堂内容未归属，建议检查对应时间段。');
+  if (missingPoints.length) {
+    const names = missingPoints.slice(0,8).map(p=>p.term).join('、');
+    warnings.push('有 ' + missingPoints.length + ' 个课堂名称未在正文中找到对应讲解，建议检查' + (missingPoints.length>8?'以下示例':'') + '（' + names + '）。');
+  }
   if (!extrasComplete) warnings.push('复习包不完整：总结/混淆/试题/复习计划未全部生成');
   if (titleReport.issues.some(item => item.code === 'title-unresolved')) warnings.push('有标题仍未通过一致性检查');
   const result = { blocks, summary, quality: {}, warnings };
@@ -1070,23 +1299,33 @@ async function run({ quote, call, common = '', onCandidate = () => {} }) {
     policyVersion,
     titlePolicy: 'short',
     promptContractVersion: promptContract.VERSION,
-    stages: 7,
+    stages: 9,
     calls: {
       outline: 1,
-      framework: frameworkRaw ? 1 : 0,
+      framework: 1,
       writer: writerCalls.count,
-      critic: criticCalls.count,
+      critic: critic.calls,
+      reading: 1,
+      evidence: evidenceReport.calls,
       extras: extrasCalls.count,
       coverage: mergeCalls.count,
       titleRepair: titleReport.changed || 0,
     },
     writerCalls: writerCalls.count,
+    frameworkFallback: !!framework.fallback,
+    critic: { batches: critic.calls, failed: critic.failed, applied: critic.applied, rejected: critic.rejected, issues: critic.issues },
     noteCount: blocks.length,
     targetNotes: { min: STUDY.limits.minNotes, max: STUDY.limits.maxNotes },
     coverage: {
       ...audit,
-      text: coverageText(audit, outline),
+      text: coverageText(audit),
       rejectedOmissions: outline.rejectedOmissions || [],
+      restoredFocus,
+      restoredNotes,
+      checkedPoints: points.length,
+      initialGaps,
+      missingPoints,
+      explicitFocus: focusAssignments,
       repair: repairReport,
     },
     cues: {
@@ -1097,6 +1336,11 @@ async function run({ quote, call, common = '', onCandidate = () => {} }) {
       missingQuestions: blocks.filter(block => !(block.questions || []).length).length,
     },
     evidenceQuotes: quoteReport,
+    pageChecks: {
+      matchedNotes: [...matches.values()].filter(rows => rows.length).length,
+      cited: blocks.reduce((n, block) => n + (block.checks || []).length, 0),
+      conflicts: blocks.reduce((n, block) => n + (block.checks || []).filter(x => x.kind === 'conflict').length, 0),
+    },
     links: {
       cards: blocks.filter(block => (block.relatedKeys || []).length).length,
       links: blocks.reduce((sum, block) => sum + (block.relatedKeys || []).length, 0),
@@ -1117,7 +1361,9 @@ async function run({ quote, call, common = '', onCandidate = () => {} }) {
     shortMerges: merged.merges,
     termGuard: guard,
     doubtResolver: { removed: doubt.removed, resolutions: doubt.resolutions },
+    evidenceReport,
     detailGuard: detailCounts,
+    reading: readingReport,
     outputIncomplete,
   };
   return result;
@@ -1130,7 +1376,9 @@ module.exports = {
   outlineMessages,
   frameworkMessages,
   writerMessages,
+  pageMatches,
   criticMessages,
+  readingMessages,
   extrasMessages,
   coverageRepairMessages,
   normalizeExtras,

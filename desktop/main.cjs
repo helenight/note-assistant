@@ -34,6 +34,7 @@ function receiveCard(args){const id=cardIdFromArguments(args);if(id){pendingCard
 app.on('second-instance',(_event,args)=>receiveCard(args));
 app.on('open-url',(_event,url)=>receiveCard([url]));
 let worker;
+let assistPilotDirectory;
 const pending = new Map();
 const exposedMethods = new Set(['overview', 'course.create', 'lesson.create', 'lesson.get', 'segment.save', 'segment.confirm', 'material.review', 'block.add', 'block.save', 'block.move', 'block.history', 'block.restore', 'settings.get', 'settings.save', 'cloud.budget', 'cloud.list', 'cloud.job', 'cloud.adopt', 'cloud.answer', 'cloud.reconcile']);
 for(const method of ['cloud.bill_set','cloud.bill_clear','cloud.open_source'])exposedMethods.add(method);
@@ -42,6 +43,7 @@ for(const method of ['card.location','card.list','card.map','card.annotation_add
 exposedMethods.add('pipeline.notes_regenerate');
 exposedMethods.add('pipeline.notes_generate');
 exposedMethods.add('notes.request');
+exposedMethods.add('cloud.quote_cancel');
 exposedMethods.add('pipeline.notes_shadow');
 exposedMethods.add('pipeline.asr_shadow');
 exposedMethods.add('pipeline.transcript_cleanup');
@@ -55,6 +57,7 @@ for(const method of ['note.figure_preview','note.figure_create','note.figure_lay
 for(const method of ['cardctx.get','cardctx.build','cardctx.save','cardctx.feedback'])exposedMethods.add(method);
 exposedMethods.add('note.page_thumb');
 exposedMethods.add('pipeline.auto_prep');
+for(const name of ['preview','local','undo','history','comparison'])exposedMethods.add('review.assist_'+name);
 for(const method of ['search.query','search.rebuild'])exposedMethods.add(method);
 exposedMethods.add('export.lesson');
 exposedMethods.add('export.map');
@@ -90,12 +93,13 @@ function billingMonth(value){
 const glossaryDirectory=path.join(dataDirectory,'glossaries');
 // Textbook / courseware term tables live in the data directory so they survive
 // app upgrades. They only feed free ASR hotwords.
-async function glossaryTerms(){
+async function glossaryTerms(courseName){
   const tables=[];
   let names=[];
   try{names=await fs.promises.readdir(glossaryDirectory);}catch{return tables;}
   for(const name of names){
-    if(!name.endsWith('.json'))continue;
+    if(!name.endsWith('.json')||/[._-](?:before|backup|bak|old)(?:[._-]|$)/i.test(name))continue;
+    if(courseName&&name.slice(0,-5)!==courseName)continue;
     try{
       const value=JSON.parse(await fs.promises.readFile(path.join(glossaryDirectory,name),'utf8'));
       if(value&&Array.isArray(value.terms))tables.push(value);
@@ -158,7 +162,7 @@ async function previewPrep(lessonId,options={}){
     for(const material of selected){
       const role=material.materialRole||{};
       if(role.role==='lecture'&&material.kind==='audio'&&!material.segments?.some(segment=>String(segment.text||'').trim())){
-        const quote=await cloud.prepare({action:'audio',materialId:material.id});
+        const quote=await cloud.prepare({action:'audio',materialId:material.id,estimateOnly:true});
         quotes.push(quote.id);items.push({quoteId:quote.id,materialId:material.id,name:material.name,action:'audio',reserved:quote.reserved,seconds:quote.seconds});
       }else if(needsReferenceRecognition(material,selection.image(material.id))){
         const quote=await cloud.prepare({action:'image',materialId:material.id});
@@ -202,7 +206,7 @@ function startWorker() {
   } else {
     const localPython = path.join(app.getAppPath(), '.venv', 'Scripts', 'python.exe');
     executable = process.env.NOTE_ASSISTANT_PYTHON || (fs.existsSync(localPython) ? localPython : 'python');
-    args = [path.join(app.getAppPath(), 'worker', 'main.py'), '--data-dir', dataDirectory];
+    args = [path.join(app.getAppPath(), 'worker', 'main.py'), '--data-dir', assistPilotDirectory || dataDirectory];
   }
   const child = spawn(executable, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PYTHONUTF8: '1' } });
   worker = child;
@@ -300,6 +304,24 @@ async function exportFile(scope, id, format) {
 }
 
 app.whenReady().then(async () => {
+  if(!app.isPackaged&&process.env.NOTE_ASSISTANT_TEST_MODE==='1'&&process.argv.includes('--blind-review-pilot')){
+    try{
+      const {run}=require('../scripts/blind-review-pilot.cjs');
+      await run(dataDirectory,readKey,process.argv.includes('--send-blind-review'));
+    }catch(error){console.error('独立试验停止',error.message);process.exitCode=1;}
+    finally{app.quit();}
+    return;
+  }
+  if(!app.isPackaged&&process.env.NOTE_ASSISTANT_TEST_MODE==='1'&&process.argv.includes('--assist-pilot')){
+    try{
+      const pilot=require('../scripts/review-assist-live.cjs');
+      const fixture=await pilot.prepare(dataDirectory);
+      assistPilotDirectory=fixture.directory;
+      await pilot.run(fixture,cloud,request);
+    }catch(error){console.error('试跑停止',error.message);process.exitCode=1;}
+    finally{app.quit();}
+    return;
+  }
   protocol.handle('study-asset', async (incoming) => {
     try {
       const url = new URL(incoming.url);
@@ -373,7 +395,7 @@ app.whenReady().then(async () => {
       return {data:await request('lesson.get',{lessonId:params.lessonId}),report:{...result.report,batches:result.batches,cost:result.cost,usage:result.usage,glossaryUsed:result.glossaryUsed,changedSegments:saved.changed,model:result.model}};
     }
     if(method==='pipeline.auto_prep')return autoPrep.run({lessonId:params.lessonId,materialIds:params.materialIds||[]});
-    if(method==='notes.request')return notes.request({lessonId:params.lessonId,requireTextbook:true});
+    if(method==='notes.request')return notes.request({lessonId:params.lessonId,requireTextbook:true,preview:params.preview===true});
     if(method==='pipeline.notes_generate'){await notes.request({lessonId:params.lessonId,requireTextbook:true,...(params.refineJobId?{refineJobId:params.refineJobId,...(params.verifiedDoubts?{verifiedDoubts:params.verifiedDoubts}:{})}:{})});return request('lesson.get',{lessonId:params.lessonId});}
     if(method==='pipeline.notes_retry'||method==='pipeline.notes_regenerate'){await notes.request({lessonId:params.lessonId,requireTextbook:true});return request('lesson.get',{lessonId:params.lessonId});}
     const result=await request(method, params);
